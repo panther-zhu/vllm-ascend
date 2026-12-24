@@ -5,25 +5,30 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import torch_npu
 from torch import nn
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import CUDAGraphMode
 from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
+from vllm.forward_context import override_forward_context
 from vllm.model_executor import offloader
 from vllm.model_executor.models import deepseek_v2
 
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.device.device_op import BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.glm54 import attention as glm54_attention
 from vllm_ascend.models.glm54 import config as glm54_config
 from vllm_ascend.models.glm54 import model as glm54_model
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
-from vllm_ascend.models.glm54.config import LoopConfig, validate_glm54_config
+from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import Glm54Layout
-from vllm_ascend.models.glm54.loop import DampGate, LoopKVCache
+from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, LoopKVCache
 from vllm_ascend.models.glm54.model import Glm54Model, expand_loop_moe_calls
+from vllm_ascend.ops.mla import mla_forward
 
 
 @pytest.fixture(autouse=True)
@@ -121,13 +126,13 @@ def test_supported_config(tp_size, dp_size):
     value.parallel_config.enable_eplb = False
     value.cache_config.enable_prefix_caching = True
     value.quant_config = SimpleNamespace(get_name=lambda: "fp8")
-    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
 def test_moe_dispatcher_tracks_invocations_without_duplicating_physical_layers():
     names = [f"model.layers.{index}.mlp.experts" for index in range(1, 6)]
     compilation = SimpleNamespace(static_all_moe_layers=["other.model.layers.0.mlp.experts", *names])
-    expand_loop_moe_calls(compilation, 1, LoopConfig(2, 4, 128))
+    expand_loop_moe_calls(compilation, 1, Glm54Layout(2, 2, 2, 6))
     assert compilation.static_all_moe_layers == [
         "other.model.layers.0.mlp.experts",
         names[0],
@@ -147,6 +152,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
             super().__init__()
             self.weight = nn.Parameter(torch.ones(4))
             self.impl = SimpleNamespace()
+            self.kv_lora_rank = 512
             self.qk_rope_head_dim = 64
             self.layer_name = "model.layers.2.attn"
 
@@ -159,10 +165,8 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
     source = Source()
     value = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     cache = LoopKVCache(source, "model.layers.2.loop_kv", 128, value)
-    cache.process_weights_after_loading()
-    cache.process_weights_after_loading(torch.bfloat16)
     assert list(cache.parameters()) == []
-    spec = cache.get_kv_cache_spec(value)
+    spec = cache.get_kv_cache_config(value).spec
     assert isinstance(spec, Glm54WindowCacheSpec)
     assert spec.sliding_window == 128
     assert spec.page_size_bytes == 128 * 576 * 2
@@ -170,8 +174,104 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
     assert value.compilation_config.static_forward_context[cache.layer_name] is cache
     work_buffer = torch.tensor([[1, 7]])
     source.impl.topk_indices_buffer = work_buffer
-    assert cache.impl.topk_indices_buffer is work_buffer
+    assert cache.impl.source.impl.topk_indices_buffer is work_buffer
     assert spec.source_layer_index == 2
+
+
+def attention_update(lse, outputs, mode):
+    values = torch.stack(outputs)
+    assert torch.isfinite(values).all()
+    weights = torch.stack(lse).softmax(0)
+    return (values * weights.unsqueeze(-1)).sum(0), None
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
+def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monkeypatch, dtype):
+    packed = dtype != torch.bfloat16
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl.qk_rope_head_dim, impl.scale = 2, 1.0
+    impl.enable_sparse_sfa_c8, impl.enable_sparse_sfa_turboquant = packed, False
+    impl.is_kimi_k31 = False
+    impl._parallel_o_proj = None
+    saved = torch.tensor([[2, -1, 2, 5], [1, -1, -1, -1], [-1, -1, -1, -1]], dtype=torch.int32)
+    impl.topk_indices_buffer = saved.clone()
+    q = torch.ones(3, 1, 2)
+    impl.preprocess_kv_reuse = Mock(return_value=(q, q))
+    impl._v_up_proj = lambda latent: latent.flatten(1)
+    impl.o_proj = lambda hidden: (hidden, None)
+
+    def cache():
+        return tuple(torch.empty(1, 128, 1, 2, dtype=dtype) for _ in range(1 if packed else 2))
+
+    source = SimpleNamespace(
+        impl=impl, kv_lora_rank=2, qk_rope_head_dim=2, layer_name="model.layers.2.attn", kv_cache=cache()
+    )
+    wrapper = SimpleNamespace(mla_attn=source, hidden_size=2, output_token_shard_size=1)
+    value = config()
+    context = value.compilation_config.static_forward_context = {}
+    layer = LoopAttention(wrapper, "model.layers.4.self_attn", 3, value)
+    window = cache()
+    layer.mla_attn.bind_kv_cache(window)
+    main = SimpleNamespace(
+        block_table=torch.tensor([[1], [2]]), cum_query_lens=torch.tensor([1, 3]), seq_lens=torch.tensor([5, 2])
+    )
+    local = SimpleNamespace(
+        block_table=torch.tensor([[3], [4]]),
+        cum_query_lens=main.cum_query_lens,
+        seq_lens=main.seq_lens,
+        positions=torch.tensor([4, 0, 1]),
+        num_actual_tokens=3,
+        slot_mapping=torch.tensor([0, 1, 2]),
+        cos=q,
+        sin=q,
+    )
+    metadata = {source.layer_name: main, layer.mla_attn.layer_name: local}
+    ctx = SimpleNamespace(no_compile_layers=context, attn_metadata=metadata, cudagraph_runtime_mode=CUDAGraphMode.NONE)
+
+    def attend(**kwargs):
+        history = kwargs["key"] is source.kv_cache[0]
+        assert kwargs["key"] is (source.kv_cache[0] if history else window[0])
+        assert kwargs["block_table"] is (main if history else local).block_table
+        assert kwargs["return_softmax_lse"] and kwargs["sparse_mode"] == 0
+        assert kwargs["query"].shape[-1] == (4 if packed else 2)
+        ids = kwargs["sparse_indices"]
+        expected = [[2, 2, -1], [-1, -1, -1], [-1, -1, -1]] if history else [[2, 3, 4], [0, -1, -1], [0, 1, -1]]
+        assert ids.shape == (3, 1, 128) and ids[:, 0, :3].tolist() == expected
+        assert (ids[:, :, 3:] == -1).all()
+        mass = torch.tensor([2.0, 0.0, 0.0] if history else [1.0, 1.0, 0.0]).view(1, 3, 1)
+        maximum = torch.zeros_like(mass) if history else torch.full_like(mass, 2.0).log()
+        output = torch.full_like(q, 3.0 if history else 7.0)
+        return output.masked_fill(mass.transpose(0, 1) == 0, torch.nan), maximum, mass
+
+    kernel = "npu_kv_quant_sparse_flash_attention_vllm" if packed else "npu_sparse_flash_attention"
+    monkeypatch.setattr(torch.ops._C_ascend, kernel, attend, raising=False)
+    monkeypatch.setattr(torch_npu, "npu_attention_update", attention_update, raising=False)
+    monkeypatch.setattr(glm54_attention, "DeviceOperator", BaseDeviceAdaptor)
+    monkeypatch.setattr(torch.ops.vllm, "mla_forward", mla_forward, raising=False)
+    hidden = torch.ones(4, 2)
+    with override_forward_context(ctx):
+        result = layer(local.positions, hidden)
+        ctx.attn_metadata = None
+        torch.testing.assert_close(layer(local.positions, hidden), torch.zeros_like(hidden))
+    impl.preprocess_kv_reuse.assert_called_once()
+    write = impl.preprocess_kv_reuse.call_args.kwargs
+    assert write["target_cache"] is window and write["attn_metadata"] is local
+    torch.testing.assert_close(write["slot_mapping"], local.slot_mapping)
+    torch.testing.assert_close(impl.topk_indices_buffer, saved)
+    torch.testing.assert_close(result, torch.tensor([[5.0, 5.0], [7.0, 7.0], [0.0, 0.0], [0.0, 0.0]]))
+
+
+def test_loop_merge_masks_unwritten_rows_using_live_query_lengths(monkeypatch):
+    monkeypatch.setattr(torch_npu, "npu_attention_update", attention_update, raising=False)
+    output = torch.tensor([[[3.0], [5.0]], [[torch.nan], [torch.nan]]])
+    # Positive stale sums must not make an unwritten graph row look valid.
+    bank = output, torch.zeros(1, 2, 2), torch.ones(1, 2, 2)
+    query_ends = torch.tensor([1], dtype=torch.int32)
+    result = glm54_attention._merge_banks(bank, bank, query_ends)
+    torch.testing.assert_close(result[0], output[0])
+    torch.testing.assert_close(result[1], torch.zeros_like(output[1]))
+    query_ends.zero_()
+    torch.testing.assert_close(glm54_attention._merge_banks(bank, bank, query_ends), torch.zeros_like(output))
 
 
 def test_existing_sfa_routes_reuse_with_model_rope_without_overwriting_metadata():
@@ -229,9 +329,11 @@ def test_single_token_sequence_parallel_restores_live_row_between_layers(monkeyp
     torch.testing.assert_close(states, torch.zeros(1, 4))
 
 
-def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch):
+@pytest.mark.parametrize("cycles", [2, 3])
+def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, cycles):
     value = config()
     text = value.model_config.hf_config
+    text.loop_cycles = cycles
     text.hidden_size, text.vocab_size, text.index_topk = 4, 8, 2
     text.rms_norm_eps = 1e-5
     text.indexer_types = ["full", "shared"] * 3
@@ -253,11 +355,13 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
             wrapper = nn.Module()
             wrapper.hidden_size, wrapper.output_token_shard_size = 4, 1
             attention = nn.Module()
+            attention.kv_lora_rank, attention.qk_rope_head_dim = 512, 64
             attention.layer_name = f"{prefix}.self_attn.attn"
             attention.impl = AscendSFAImpl.__new__(AscendSFAImpl)
             attention.impl.topk_indices_buffer = topk_indices_buffer
             attention.impl.index_group_builder = index_group_builder
             wrapper.mla_attn = attention
+            wrapper.impl = attention.impl
             self.self_attn.mla_attn = wrapper
             vllm_config.compilation_config.static_forward_context[attention.layer_name] = attention
             vllm_config.compilation_config.static_all_moe_layers.append(f"{prefix}.mlp.experts")
@@ -270,31 +374,34 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     monkeypatch.setattr(deepseek_v2, "get_fused_shared_expert_layers", lambda *args, **kwargs: [])
     monkeypatch.setattr(deepseek_v2, "RMSNorm", lambda *args, **kwargs: nn.Identity())
     model = Glm54Model(vllm_config=value, prefix="model")
-    assert len(model.layers) == 8
+    assert len(model.layers) == 4 + 2 * cycles
     assert model.layers[4].mlp is model.layers[2].mlp
     assert model.layers[5].mlp is model.layers[3].mlp
     assert model.layers[4].input_layernorm is model.layers[2].input_layernorm
     assert len(list(model.layers.parameters())) == 6
     implementations = model.attention_impls
-    assert implementations[2] is not implementations[4]
-    assert model.layers[4].self_attn.mla_attn.skip_topk
-    assert implementations[4].skip_topk and not implementations[4].has_indexer
+    assert len(implementations) == 6
+    window = model.layers[4].self_attn.mla_attn
+    assert window.impl.source is model.layers[2].self_attn.mla_attn.mla_attn
     assert implementations[2].topk_indices_buffer is implementations[3].topk_indices_buffer
-    assert implementations[4].topk_indices_buffer is implementations[2].topk_indices_buffer
-    assert implementations[5].topk_indices_buffer is implementations[2].topk_indices_buffer
+    assert model.layers[5].self_attn.mla_attn.impl.source.impl is implementations[3]
+    assert implementations[2].use_index_cache and implementations[2].has_kv_reuse_cache
+    if cycles == 3:
+        third = model.layers[6].self_attn.mla_attn
+        assert third.impl.source is window.impl.source
+        assert third.layer_name != window.layer_name and third.kv_cache is not window.kv_cache
     implementations[2].topk_indices_buffer.fill_(2)
-    implementations[6].topk_indices_buffer.fill_(9)
-    assert torch.all(implementations[4].topk_indices_buffer == 2)
-    assert value.compilation_config.static_all_moe_layers == [
-        f"model.layers.{index}.mlp.experts" for index in (0, 1, 2, 3, 2, 3, 6, 7)
-    ]
+    implementations[4].topk_indices_buffer.fill_(9)
+    assert torch.all(window.impl.source.impl.topk_indices_buffer == 2)
+    coda = model.loop_layout.coda_start
+    order = [0, 1] + [2, 3] * cycles + [coda, coda + 1]
+    assert value.compilation_config.static_all_moe_layers == [f"model.layers.{index}.mlp.experts" for index in order]
 
 
 @pytest.mark.parametrize("fail_second_pass", [False, True])
 def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_second_pass):
     model = Glm54Model.__new__(Glm54Model)
     nn.Module.__init__(model)
-    model.loop_config = LoopConfig(2, 4, 128)
     model.loop_layout = Glm54Layout(2, 2, 2, 6)
     model.end_layer = 8
     model.attention_impls = [SimpleNamespace(position_rope=None) for _ in range(8)]
@@ -343,7 +450,6 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
 def test_cycle_input_is_preserved_when_decoder_updates_its_input_in_place():
     model = Glm54Model.__new__(Glm54Model)
     nn.Module.__init__(model)
-    model.loop_config = LoopConfig(0, 1, 128)
     model.loop_layout = Glm54Layout(0, 1, 2, 1)
     model.end_layer = 2
 
@@ -382,8 +488,6 @@ def test_decode_graph_preserves_python_loop_execution(monkeypatch):
     value.compilation_config.mode = CompilationMode.VLLM_COMPILE
     value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
     value.compilation_config.static_all_moe_layers = []
-    value.speculative_config = SimpleNamespace(method="mtp")
-
     # Keep construction on CPU while exercising the inherited compile wrapper.
     monkeypatch.setattr(deepseek_v2, "current_platform", SimpleNamespace(device_type="cpu"))
     monkeypatch.setattr(deepseek_v2, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
@@ -391,7 +495,6 @@ def test_decode_graph_preserves_python_loop_execution(monkeypatch):
     monkeypatch.setattr(deepseek_v2, "make_layers", lambda *args, **kwargs: (0, 0, nn.ModuleList()))
     monkeypatch.setattr(deepseek_v2, "get_fused_shared_expert_layers", lambda *args, **kwargs: [])
     monkeypatch.setattr(deepseek_v2, "RMSNorm", lambda *args, **kwargs: nn.Identity())
-    monkeypatch.setattr(glm54_model, "validate_glm54_config", lambda _: LoopConfig(0, 0, 128))
     compile_init = Mock(side_effect=AssertionError("Python attention state must not be traced by Dynamo"))
     monkeypatch.setattr(TorchCompileWithNoGuardsWrapper, "__init__", compile_init)
 

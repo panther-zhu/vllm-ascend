@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from copy import deepcopy
-from dataclasses import dataclass
 
 import torch
 from transformers import PretrainedConfig
@@ -10,37 +9,18 @@ from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
-from vllm_ascend.models.glm54.layout import expand_glm54_config, map_quantization_layers
+from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
 
-@dataclass(frozen=True)
-class LoopConfig:
-    start: int
-    end: int
-    window: int
-    cycles: int = 2
-
-    @classmethod
-    def from_hf_config(cls, config):
-        physical_layers = getattr(config, "loop_physical_num_hidden_layers", getattr(config, "num_hidden_layers", 0))
-        if not hasattr(config, "loop_prelude_layers"):
-            raise ValueError("GLM-5.4 requires loop regions in the checkpoint config")
-        start = config.loop_prelude_layers
-        end = start + config.loop_layers
-        cycles = config.loop_cycles
-        if type(cycles) is not int or cycles < 2:
-            raise ValueError("GLM-5.4 requires at least two loop cycles")
-        if end + config.loop_coda_layers != physical_layers:
-            raise ValueError("GLM-5.4 physical layers must equal prelude + loop + coda")
-        values = (start, end, config.loop_swa_window)
-        if any(type(value) is not int for value in values):
-            raise ValueError("Loop bounds and window size must be integers")
-        start, end, window = values
-        if not 0 <= start < end <= physical_layers or window <= 0:
-            raise ValueError(
-                "Expected 0 <= loop_start_layer < loop_end_layer <= num_hidden_layers and a positive window"
-            )
-        return cls(start, end, window, cycles)
+def _validate_loop_config(config) -> Glm54Layout:
+    layout = Glm54Layout.from_config(config)
+    coda = getattr(config, "loop_coda_layers", None)
+    if type(coda) is not int or layout.first_loop_end + coda != layout.physical_layers:
+        raise ValueError("GLM-5.4 physical layers must equal prelude + loop + coda")
+    window = getattr(config, "loop_swa_window", None)
+    if type(window) is not int or window <= 0:
+        raise ValueError("GLM-5.4 requires a positive integer window size")
+    return layout
 
 
 class Glm54TextConfig(PretrainedConfig):
@@ -142,9 +122,9 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config):
         text = model_config.hf_text_config
-        LoopConfig.from_hf_config(text)
+        layout = _validate_loop_config(text)
         already_expanded = hasattr(text, "loop_physical_num_hidden_layers")
-        layout = expand_glm54_config(text)
+        expand_glm54_config(text, layout)
         prefix = "language_model.model." if model_config.hf_config is not text else "model."
         for config in (model_config.hf_config, text):
             quant = getattr(config, "quantization_config", None)
@@ -162,7 +142,7 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
 def validate_glm54_config(vllm_config):
     model = vllm_config.model_config
     config = getattr(model, "hf_text_config", model.hf_config)
-    loop = LoopConfig.from_hf_config(config)
+    layout = _validate_loop_config(config)
     parallel = vllm_config.parallel_config
     if parallel.pipeline_parallel_size != 1:
         raise ValueError("GLM-5.4 currently requires PP=1")
@@ -204,4 +184,4 @@ def validate_glm54_config(vllm_config):
         raise ValueError("GLM-5.4 does not support DBO")
     if getattr(config, "llama_4_scaling", None) is not None:
         raise ValueError("GLM-5.4 does not support llama_4_scaling")
-    return loop
+    return layout

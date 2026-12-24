@@ -20,15 +20,12 @@ from vllm_ascend.core.kv_cache_interface import (
 
 @dataclass(frozen=True, kw_only=True)
 class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
+    kv_lora_rank: int
+    qk_rope_head_dim: int
+    contiguous_cache_components: bool = True
     max_tp_shards: int | None = 1
     uses_packed_sfa_main_cache: bool = False
     source_layer_index: int | None = field(default=None, compare=False)
-
-    @classmethod
-    def merge(cls, specs: list["Glm54WindowCacheSpec"]) -> "Glm54WindowCacheSpec":
-        packed = specs[0].uses_packed_sfa_main_cache
-        assert all(spec.uses_packed_sfa_main_cache == packed for spec in specs)
-        return replace(super().merge(specs), uses_packed_sfa_main_cache=packed)
 
 
 def is_glm54_model(config):
@@ -118,42 +115,12 @@ def glm54_cache_config(config, groups, num_blocks):
     )
 
 
-def allocate_glm54_cache(config, cache_config, allocate):
-    specs = {
-        name: spec for group in cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
-    }
-    context = config.compilation_config.static_forward_context
+def allocate_glm54_cache(cache_config: KVCacheConfig, allocate):
+    """Allocate one dense slot for owners with disjoint block IDs."""
     result = {}
-    # Different groups own disjoint pool IDs. Their layer views may share a
-    # backing slot, but layers in the same group always use different slots.
     for tensor in cache_config.kv_cache_tensors:
-        # Replanned descriptors carry the total backing size for budget accounting.
-        # This allocator gives each slot its own correctly shaped component buffers.
-        slot_bytes = cache_config.num_blocks * tensor.block_stride
-        name = tensor.layers[0]
-        spec = specs[name]
-        if getattr(spec, "uses_packed_sfa_main_cache", False):
-            parts = allocate(slot_bytes)
-        elif isinstance(spec, AscendSFAIndexerCacheSpec):
-            scale_bytes = (
-                cache_config.num_blocks
-                * spec.sfa_dcp_replicated_indexer_size
-                * spec.block_size
-                * spec.num_kv_heads
-                * spec.scale_dim
-                * spec.scale_dtype.itemsize
-            )
-            parts = (allocate(slot_bytes - scale_bytes),)
-            if scale_bytes:
-                parts += (allocate(scale_bytes),)
-        else:
-            layer = context[name]
-            if spec.head_size != layer.kv_lora_rank + layer.qk_rope_head_dim:
-                raise ValueError("GLM-5.4 requires split latent/RoPE cache pages")
-            latent_bytes = (
-                cache_config.num_blocks * spec.block_size * spec.num_kv_heads * layer.kv_lora_rank * spec.dtype.itemsize
-            )
-            parts = (allocate(latent_bytes), allocate(slot_bytes - latent_bytes))
+        # A replanned descriptor's size can include the entire pool.
+        raw = allocate(cache_config.num_blocks * tensor.block_stride)
         for owner in tensor.layers:
-            result[owner] = parts
+            result[owner] = raw
     return result

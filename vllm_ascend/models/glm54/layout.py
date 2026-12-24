@@ -38,10 +38,20 @@ class Glm54Layout:
 
     @classmethod
     def from_config(cls, config):
-        physical = getattr(config, "loop_physical_num_hidden_layers", config.num_hidden_layers)
-        if hasattr(config, "loop_prelude_layers"):
-            return cls(config.loop_prelude_layers, config.loop_layers, config.loop_cycles, physical)
-        return cls(config.loop_start_layer, config.loop_end_layer - config.loop_start_layer, 2, physical)
+        physical = getattr(config, "loop_physical_num_hidden_layers", getattr(config, "num_hidden_layers", None))
+        layout = cls(
+            getattr(config, "loop_prelude_layers", None),
+            getattr(config, "loop_layers", None),
+            getattr(config, "loop_cycles", None),
+            physical,
+        )
+        if any(type(value) is not int for value in (layout.start, layout.loop_layers, physical)):
+            raise ValueError("GLM-5.4 loop bounds must be integers")
+        if type(layout.cycles) is not int or layout.cycles < 2:
+            raise ValueError("GLM-5.4 requires at least two loop cycles")
+        if not 0 <= layout.start < layout.first_loop_end <= physical:
+            raise ValueError("GLM-5.4 requires a nonempty loop within the physical layers")
+        return layout
 
 
 def indexer_checkpoint_prefix(prefix, config):
@@ -84,8 +94,9 @@ def map_quantization_layers(quant, layout, *, expand):
     return quant
 
 
-def expand_glm54_config(config):
-    layout = Glm54Layout.from_config(config)
+def expand_glm54_config(config, layout: Glm54Layout | None = None) -> Glm54Layout:
+    if layout is None:
+        layout = Glm54Layout.from_config(config)
     if not hasattr(config, "loop_physical_num_hidden_layers"):
         config.loop_physical_num_hidden_layers = layout.physical_layers
         if isinstance(getattr(config, "quantization_config", None), dict):

@@ -9,7 +9,6 @@ from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, Deeps
 from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.model_executor.models.utils import extract_layer_index
 
-from vllm_ascend.ascend_forward_context import loop_pass
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 from vllm_ascend.models.glm54.config import validate_glm54_config
@@ -38,20 +37,20 @@ class Glm54LaterCycleLayer(DeepseekV2DecoderLayer):
         self.use_mha = source.use_mha
         self.use_sequence_parallel_moe = source.use_sequence_parallel_moe
         self.routed_scaling_factor = source.routed_scaling_factor
-        self.self_attn = LoopAttention(source.self_attn, f"{prefix}.self_attn", window, vllm_config)
+        self.self_attn = LoopAttention(source.self_attn.mla_attn, f"{prefix}.self_attn", window, vllm_config)
         self.mlp = source.mlp
         self.input_layernorm = source.input_layernorm
         self.post_attention_layernorm = source.post_attention_layernorm
 
 
-def expand_loop_moe_calls(compilation_config, first_owned_entry, loop):
+def expand_loop_moe_calls(compilation_config, first_owned_entry, layout):
     registered = compilation_config.static_all_moe_layers
     owned = registered[first_owned_entry:]
-    prelude = [name for name in owned if extract_layer_index(name) < loop.start]
-    repeated = [name for name in owned if loop.start <= extract_layer_index(name) < loop.end]
-    coda = [name for name in owned if extract_layer_index(name) >= loop.end]
+    prelude = [name for name in owned if extract_layer_index(name) < layout.start]
+    repeated = [name for name in owned if layout.start <= extract_layer_index(name) < layout.first_loop_end]
+    coda = [name for name in owned if extract_layer_index(name) >= layout.first_loop_end]
     # The dispatcher consumes an entry per invocation, including reused layers.
-    registered[first_owned_entry:] = prelude + repeated * loop.cycles + coda
+    registered[first_owned_entry:] = prelude + repeated * layout.cycles + coda
 
 
 @ignore_torch_compile
@@ -62,9 +61,9 @@ class Glm54Model(DeepseekV2Model):
         self.compilation_config = vllm_config.compilation_config
         self._allow_aot_compile = False
         self.do_not_compile = True
-        self.loop_config = validate_glm54_config(vllm_config)
+        self.loop_layout = layout = validate_glm54_config(vllm_config)
         self.config = vllm_config.model_config.hf_config
-        self.loop_layout = layout = expand_glm54_config(self.config)
+        expand_glm54_config(self.config, layout)
         self.hidden_size = self.config.hidden_size
         self.vocab_size = self.config.vocab_size
         self.device = deepseek_v2.current_platform.device_type
@@ -81,12 +80,11 @@ class Glm54Model(DeepseekV2Model):
             device=self.device,
         )
         pattern = self.config.index_topk_pattern
-        anchors = {slot: pattern.rfind("F", 0, slot + 1) for slot in range(layout.first_loop_end)}
-        retained = {anchors[slot] for slot in range(layout.start, layout.first_loop_end)}
-        if -1 in retained:
+        # The first shared indexer in the loop can refer to a prelude layer.
+        first_anchor = pattern.rfind("F", 0, layout.start + 1)
+        if first_anchor < 0:
             raise ValueError("GLM-5.4 loop layers require a preceding full indexer")
         sources = {}
-        buffers = {}
         current_buffer = buffer
 
         def build_slot(prefix):
@@ -94,18 +92,16 @@ class Glm54Model(DeepseekV2Model):
             slot = extract_layer_index(prefix)
             physical = layout.physical_layer(slot)
             if layout.first_loop_end <= slot < layout.coda_start:
-                return Glm54LaterCycleLayer(sources[physical], prefix, self.loop_config.window, vllm_config)
-            if slot == layout.coda_start:
-                current_buffer = buffers[layout.first_loop_end - 1]
+                return Glm54LaterCycleLayer(sources[physical], prefix, self.config.loop_swa_window, vllm_config)
             if pattern[slot] == "F":
-                current_buffer = torch.empty_like(buffer) if slot in retained else buffer
+                retained = first_anchor <= slot < layout.first_loop_end
+                current_buffer = torch.empty_like(buffer) if retained else buffer
             layer = DeepseekV2DecoderLayer(
                 vllm_config=vllm_config,
                 prefix=prefix,
                 topk_indices_buffer=current_buffer,
                 index_group_builder=None,
             )
-            buffers[slot] = current_buffer
             sources[physical] = layer
             return layer
 
@@ -121,11 +117,11 @@ class Glm54Model(DeepseekV2Model):
             ["hidden_states", "residual"], self.hidden_size
         )
         self.aux_hidden_state_layers = ()
-        expand_loop_moe_calls(vllm_config.compilation_config, first_moe_entry, self.loop_config)
+        expand_loop_moe_calls(vllm_config.compilation_config, first_moe_entry, layout)
         self.damp_gates = nn.ModuleList(DampGate(self.hidden_size) for _ in range(layout.cycles))
-        self.attention_impls = [layer.self_attn.mla_attn.mla_attn.impl for layer in self.layers]
+        self.attention_impls = [layer.self_attn.mla_attn.impl for layer in sources.values()]
         register_mrope(self, self.config, self.device)
-        if any(not isinstance(layer.self_attn.mla_attn.mla_attn.impl, AscendSFAImpl) for layer in sources.values()):
+        if any(not isinstance(impl, AscendSFAImpl) for impl in self.attention_impls):
             raise ValueError("GLM-5.4 requires the Ascend SFA backend")
 
     def _run_layers(self, positions, hidden_states, residual, start, end):
@@ -167,10 +163,7 @@ class Glm54Model(DeepseekV2Model):
             for pass_idx, gate in enumerate(self.damp_gates):
                 inputs = hidden_states
                 offset = pass_idx * layout.loop_layers
-                with loop_pass(pass_idx):
-                    candidate, residual = self._run_layers(
-                        positions, inputs.clone(), None, start + offset, end + offset
-                    )
+                candidate, residual = self._run_layers(positions, inputs.clone(), None, start + offset, end + offset)
                 candidate = self._finish_region(candidate, residual, num_tokens)
                 hidden_states = gate(inputs, candidate)
             hidden_states, residual = self._run_layers(

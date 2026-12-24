@@ -1277,7 +1277,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         """Return the enabled fused preprocess type, or None if it cannot run."""
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
-        if getattr(quant_method, "use_mxfp8", False):
+        if isinstance(quant_method, AscendFp8BlockLinearMethod) and quant_method.use_mxfp8:
             qt = type(quant_method.mxfp8_method)
 
         # PROLOG_V3 supports dynamic W8A8 and MXFP8 SFA layers in every deployment (plain
@@ -1306,7 +1306,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         self._nope_native_indexer_query = (
             self.qk_rope_head_dim == 0 and self.has_indexer and not hasattr(self.indexer.wq_b, "weight_scale")
         )
-        if getattr(self._get_layer_quant_method(self.fused_qkv_a_proj), "use_mxfp8", False):
+        quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
+        if isinstance(quant_method, AscendFp8BlockLinearMethod) and quant_method.use_mxfp8:
             self._prepare_kv_reuse_prolog()
             return self.kv_reuse_prolog_weight_uk is not None
         self._process_weights_for_fused_prolog_v3()
@@ -1683,7 +1684,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 target_cache,
                 cos,
                 sin,
-                fused_slots,
+                _int64_kv_slots(fused_slots, attn_metadata),
                 attn_metadata=attn_metadata,
                 weight_uk=self.kv_reuse_prolog_weight_uk,
                 use_indexer=False,
@@ -1694,35 +1695,15 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         q_c, kv = self._project_native_qkv(hidden_states)
         kv_outputs = self.exec_kv(kv, cos, sin, target_cache, slot_mapping, attn_metadata)
-        return self._finish_native_qkv(
-            q_c, kv_outputs, cos, sin, target_cache, slot_mapping, attn_metadata, notify_hooks=False
-        )
-
-    def _finish_native_qkv(
-        self,
-        q_c: torch.Tensor,
-        kv_outputs: tuple | Callable[[], tuple],
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        kv_cache: tuple[torch.Tensor, ...],
-        slot_mapping: torch.Tensor,
-        attn_metadata: M,
-        *,
-        notify_hooks: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
         q_latent, q_rope = self._q_proj_and_k_up_proj(q_c)
-        if callable(kv_outputs):
-            kv_outputs = kv_outputs()
         if self.qk_rope_head_dim:
             q_rope = self.rope_single(q_rope, cos, sin)
-        if notify_hooks:
-            self._on_query_ready(q_latent, q_rope, attn_metadata)
         if self.uses_packed_sfa_main_cache:
+            if callable(kv_outputs):
+                kv_outputs = kv_outputs()
             k_rope, k_latent = kv_outputs[:2]
             scale = kv_outputs[2] if len(kv_outputs) == 3 else None
-            self._store_packed_kv_cache(k_rope, k_latent, scale, kv_cache, slot_mapping, attn_metadata)
-        if notify_hooks:
-            self._on_kv_cache_written(kv_cache, attn_metadata)
+            self._store_packed_kv_cache(k_rope, k_latent, scale, target_cache, slot_mapping, attn_metadata)
         return q_latent, q_rope
 
     def _sfa_preprocess_prolog_v3(
@@ -1869,8 +1850,7 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
         """Allow an attention backend to supply indexer selection metadata."""
-        if self.position_rope is not None:
-            indexer_metadata.cos, indexer_metadata.sin = attn_metadata.cos, attn_metadata.sin
+        return
 
     def _project_native_qkv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
@@ -2262,12 +2242,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
-        if attn_metadata is not None:
-            if self.position_rope is not None:
-                attn_metadata = copy(attn_metadata)
-                cos, sin = self.position_rope
-                attn_metadata.cos = cos[: attn_metadata.num_input_tokens]
-                attn_metadata.sin = sin[: attn_metadata.num_input_tokens]
+        if attn_metadata is not None and self.position_rope is not None:
+            attn_metadata = copy(attn_metadata)
+            cos, sin = self.position_rope
+            attn_metadata.cos = cos[: attn_metadata.num_input_tokens]
+            attn_metadata.sin = sin[: attn_metadata.num_input_tokens]
         if self._parallel_o_proj is None:
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
         pcp_partitioned = attn_metadata is not None and attn_metadata.pcp_partitioned
@@ -2457,6 +2436,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             # independently built metadata.
             assert k_hidden_states is not None
             assert indexer_attn_metadata is not None
+            if self.position_rope is not None:
+                indexer_attn_metadata = copy(indexer_attn_metadata)
+                indexer_attn_metadata.cos, indexer_attn_metadata.sin = cos, sin
             self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
             self._before_indexer(attn_metadata)
             topk_indices = self.indexer(

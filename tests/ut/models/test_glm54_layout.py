@@ -38,8 +38,9 @@ def test_checkpoint_layout_expands_idempotently_and_keeps_mtp_out_of_target():
 def test_quantization_exclusions_expand_shared_slots_and_restore_physical_draft_names():
     config = SimpleNamespace(
         num_hidden_layers=6,
-        loop_start_layer=2,
-        loop_end_layer=4,
+        loop_prelude_layers=2,
+        loop_layers=2,
+        loop_cycles=2,
         quantization_config={
             "modules_to_not_convert": [
                 "model.language_model.layers.2.self_attn.q_b_proj",
@@ -65,7 +66,9 @@ def test_quantization_exclusions_expand_shared_slots_and_restore_physical_draft_
 
 
 def test_indexer_checkpoint_prefix_only_maps_target_coda():
-    config = SimpleNamespace(model_type="glm_loop_text", num_hidden_layers=78, loop_start_layer=26, loop_end_layer=54)
+    config = SimpleNamespace(
+        model_type="glm_loop_text", num_hidden_layers=78, loop_prelude_layers=26, loop_layers=28, loop_cycles=2
+    )
     prefix = "model.layers.82.self_attn.indexer.k_cache"
     assert indexer_checkpoint_prefix(prefix, config) == "model.layers.54.self_attn.indexer.k_cache"
     for slot in (26, 54, 81, 106):
