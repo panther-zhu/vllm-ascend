@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+from vllm.v1.core.kv_cache_config_builder import KVCacheConfigBuilder
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -47,8 +47,12 @@ class Glm54WindowCacheGroup(KVCacheGroup):
     backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
 
 
-class Glm54KVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
-    """Expose one shared pool so Core derives its cost from a one-block placement."""
+class Glm54KVCacheConfigBuilder(KVCacheConfigBuilder):
+    """Pair each replicated window with its full KV owner in a single pool.
+
+    At DCP=1 both use the layer-major layouts advertised by the SFA backend.
+    The default builder's mixed-DCP restriction assumes a replicated draft.
+    """
 
     def get_kv_cache_groups(
         self, vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]

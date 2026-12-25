@@ -5,8 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm import envs as vllm_envs
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts, resolve_kv_cache_layout
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_config_builder import KVCacheConfigBuilder
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -20,10 +25,10 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
-from vllm_ascend.models.glm54.cache_config import (
-    Glm54WindowCacheSpec,
-)
+from vllm_ascend.models.glm54.attention import Glm54SFAImpl
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.models.glm54.config import Glm54TextConfig
+from vllm_ascend.models.glm54.loop import LoopKVCache
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.worker import NPUWorker
@@ -87,6 +92,58 @@ def make_builder(config):
 
 def make_groups(config, specs):
     return make_builder(config).get_kv_cache_groups(config, builder_inputs(specs))
+
+
+@pytest.mark.skipif(
+    not hasattr(KVCacheConfigBuilder, "filter_kv_cache_layouts"),
+    reason="vLLM 0.35.0 resolves layouts before consulting the platform builder",
+)
+@pytest.mark.parametrize(
+    "requested,expected", [(None, KVCacheLayout.LBNHC), ("LBHNC", KVCacheLayout.LBHNC), ("BLHNC", None)]
+)
+def test_init_cache_with_replicated_window(monkeypatch, requested, expected):
+    config = make_config()
+    config.kv_transfer_config = None
+    config.cache_config.kv_cache_layout = None
+    config.cache_config.enable_extensible_kv_cache = False
+    config.num_reprefillable_tokens = 0
+    config.max_in_flight_tokens = 256
+    config.model_config.original_max_model_len = config.model_config.max_model_len
+    config.parallel_config.tensor_parallel_size = config.parallel_config.pipeline_parallel_size = 1
+    monkeypatch.setattr(
+        current_platform, "get_kv_cache_config_builder_cls", NPUPlatform.get_kv_cache_config_builder_cls
+    )
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", requested)
+
+    specs = make_specs(layers=1, loop_layers=())
+    main = specs["model.layers.0.attn"]
+    source = SimpleNamespace(
+        layer_name="model.layers.0.attn",
+        kv_lora_rank=main.kv_lora_rank,
+        qk_rope_head_dim=main.qk_rope_head_dim,
+        impl=Glm54SFAImpl.__new__(Glm54SFAImpl),
+        get_kv_cache_spec=lambda _: main,
+    )
+    window = LoopKVCache(source, "model.layers.1.attn", 128, config)
+    layers = builder_inputs(specs)
+    layers[window.layer_name] = window.get_kv_cache_config(config)
+    backends = config.model_config.hf_text_config.get_ascend_mla_backends()
+    layouts = [[layout.name for layout in get_supported_kv_cache_layouts(backends)]]
+    if expected is None:
+        with pytest.raises(ValueError, match="BLHNC"):
+            resolve_kv_cache_layout(config, layouts, layers.values())
+        return
+    assert resolve_kv_cache_layout(config, layouts, layers.values()) is expected
+
+    groups = kv_cache_planning.get_global_kv_cache_groups(config, [layers])
+    cost = sum(spec.page_size_bytes for spec in specs.values())
+    _, (plan,) = kv_cache_planning.plan_kv_cache(config, [layers], [16 * cost], groups)
+    full, sliding = plan.kv_cache_groups
+    assert full.dcp_sharded and not sliding.dcp_sharded
+    assert sliding.manager_cls is SlidingWindowManager
+    assert plan.kv_cache_layout == expected.name
+    assert plan.num_blocks == 16
+    assert plan.kv_cache_tensors[0].layers == [source.layer_name, window.layer_name]
 
 
 def test_native_pages_and_indexer_ownership_survive_grouping():
