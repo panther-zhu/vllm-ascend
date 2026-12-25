@@ -14,7 +14,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
-from vllm_ascend.models.glm54.attention import LoopAttentionImpl
+from vllm_ascend.models.glm54.attention import Glm54WindowSFABackend, LoopAttentionImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
@@ -122,7 +122,7 @@ class LoopKVCache(nn.Module, AttentionLayerBase):
         context[prefix] = self
 
     def get_attn_backend(self):
-        return self.impl.source.get_attn_backend()
+        return Glm54WindowSFABackend
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> Glm54WindowCacheSpec:
         source = self.impl.source
