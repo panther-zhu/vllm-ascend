@@ -47,7 +47,7 @@ def standard_device_profile(monkeypatch):
 def config():
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_config=glm54_config.Glm54TextConfig(
+            hf_config=glm54_config.GlmLoopTextConfig(
                 first_k_dense_replace=2,
                 loop_prelude_layers=2,
                 loop_layers=2,
@@ -190,7 +190,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
 def test_only_loop_sfa_selects_the_window_implementation(monkeypatch, model_type):
     value = config()
     text = (
-        glm54_config.Glm54TextConfig()
+        glm54_config.GlmLoopTextConfig()
         if model_type == "glm_loop_text"
         else SimpleNamespace(model_type=model_type, num_hidden_layers=6)
     )
@@ -220,7 +220,7 @@ def test_only_loop_sfa_selects_the_window_implementation(monkeypatch, model_type
 @pytest.mark.parametrize("model_rope", [True, False])
 def test_sfa_and_indexer_use_the_same_rotary_source(monkeypatch, model_rope):
     value = config()
-    text = glm54_config.Glm54TextConfig(index_topk=2048)
+    text = glm54_config.GlmLoopTextConfig(index_topk=2048)
     if not model_rope:
         text.rope_parameters = {"rope_type": "default", "rope_theta": 1000000}
     value.model_config.hf_text_config = text

@@ -29,7 +29,7 @@ from vllm_ascend.lora.utils import (
     finalize_mla_lora,
     refresh_all_lora_classes,
 )
-from vllm_ascend.models.glm54.config import Glm54TextConfig
+from vllm_ascend.models.glm54.config import GlmLoopTextConfig
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 
@@ -141,7 +141,7 @@ class TestAscendSFAIndexerBackend(TestBase):
     @patch("vllm_ascend.attention.indexer.get_ascend_config")
     def test_glm54_coda_indexer_uses_checkpoint_layer_for_c8(self, mock_get_ascend_config, mock_get_vllm_config):
         config = mock_get_vllm_config.return_value
-        config.model_config.hf_text_config = Glm54TextConfig(
+        config.model_config.hf_text_config = GlmLoopTextConfig(
             num_hidden_layers=106,
             loop_physical_num_hidden_layers=78,
             loop_prelude_layers=26,

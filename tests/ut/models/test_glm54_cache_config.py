@@ -27,7 +27,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.models.glm54.attention import Glm54SFAImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
-from vllm_ascend.models.glm54.config import Glm54TextConfig
+from vllm_ascend.models.glm54.config import GlmLoopTextConfig
 from vllm_ascend.models.glm54.loop import LoopKVCache
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.worker.v2 import attn_utils
@@ -75,7 +75,7 @@ def make_specs(layers=6, index_stride=2, loop_layers=(2, 3)):
 
 
 def make_config():
-    text = Glm54TextConfig(architectures=["GlmLoopForCausalLM"])
+    text = GlmLoopTextConfig(architectures=["GlmLoopForCausalLM"])
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_config=text, hf_text_config=text, max_model_len=1024),
         attention_config=SimpleNamespace(hisparse_config=None),

@@ -48,7 +48,7 @@ def _validate_loop_config(config) -> Glm54Layout:
     return layout
 
 
-class Glm54TextConfig(GlmMoeDsaConfig):
+class GlmLoopTextConfig(GlmMoeDsaConfig):
     model_type = "glm_loop_text"
     base_config_key = "text_config"
     ignore_keys_at_rope_validation = {"mrope_section"}
@@ -105,7 +105,7 @@ class Glm54TextConfig(GlmMoeDsaConfig):
         self.first_k_dense_replace = dense
 
 
-class Glm54VisionConfig(PreTrainedConfig):
+class GlmLoopVisionConfig(PreTrainedConfig):
     model_type = "glm_loop_vision"
     base_config_key = "vision_config"
     default_rope_type = "axial"
@@ -134,9 +134,9 @@ class Glm54VisionConfig(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
-class Glm54Config(PreTrainedConfig):
+class GlmLoopConfig(PreTrainedConfig):
     model_type = "glm_loop"
-    sub_configs = {"text_config": Glm54TextConfig, "vision_config": Glm54VisionConfig}
+    sub_configs = {"text_config": GlmLoopTextConfig, "vision_config": GlmLoopVisionConfig}
     keys_to_ignore_at_inference = ["past_key_values"]
 
     image_token_id: int = 154854
@@ -150,14 +150,14 @@ class Glm54Config(PreTrainedConfig):
     def __post_init__(self, text_config=None, vision_config=None, **kwargs):
         super().__post_init__(**kwargs)
         self.text_config = (
-            Glm54TextConfig(**(text_config or {}))
+            GlmLoopTextConfig(**(text_config or {}))
             if text_config is None or isinstance(text_config, dict)
             else text_config
         )
         # Core HiSparse validation and sparse metadata read the outer config.
         self.index_topk = self.text_config.index_topk
         self.vision_config = (
-            Glm54VisionConfig(**(vision_config or {}))
+            GlmLoopVisionConfig(**(vision_config or {}))
             if vision_config is None or isinstance(vision_config, dict)
             else vision_config
         )

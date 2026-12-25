@@ -13,9 +13,9 @@ from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
 from vllm_ascend.models.glm54 import multimodal
 from vllm_ascend.models.glm54.config import (
-    Glm54Config,
     Glm54ModelConfig,
-    Glm54TextConfig,
+    GlmLoopConfig,
+    GlmLoopTextConfig,
 )
 from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.model import Glm54ForCausalLM
@@ -105,7 +105,7 @@ def test_failed_bucket_does_not_supply_gates_to_the_next_update(checkpoint_langu
 
 @pytest.fixture
 def checkpoint_multimodal_model(monkeypatch, checkpoint_language_model):
-    config = Glm54Config(
+    config = GlmLoopConfig(
         text_config={"hidden_size": 6144}, vision_config={"depth": 24, "hidden_size": 1024, "rms_norm_eps": 1e-5}
     )
     cls = multimodal.Glm54ForConditionalGeneration
@@ -196,7 +196,7 @@ def test_mxfp8_exclusions_are_normalized_before_modelopt(multimodal, explicit):
     }
     if explicit:
         quant["ignored_layers"] = ["lm_head"]
-    text = Glm54TextConfig(
+    text = GlmLoopTextConfig(
         first_k_dense_replace=1,
         num_hidden_layers=3,
         loop_prelude_layers=1,
@@ -219,8 +219,8 @@ def test_mxfp8_exclusions_are_normalized_before_modelopt(multimodal, explicit):
 
 @pytest.mark.parametrize("multimodal", [False, True])
 def test_modelslim_maps_physical_layers_before_indexer_selection(multimodal):
-    text = Glm54TextConfig(num_hidden_layers=78, loop_prelude_layers=26, loop_layers=28, loop_cycles=2)
-    config = Glm54Config(text_config=text) if multimodal else text
+    text = GlmLoopTextConfig(num_hidden_layers=78, loop_prelude_layers=26, loop_layers=28, loop_cycles=2)
+    config = GlmLoopConfig(text_config=text) if multimodal else text
     description = {
         "model.language_model.layers.54.self_attn.kv_b_proj.weight": "FLOAT",
         "model.layers.26.self_attn.indexer.quant_type": "FLOAT",
@@ -244,10 +244,10 @@ def test_modelslim_maps_physical_layers_before_indexer_selection(multimodal):
 
 @pytest.mark.parametrize("use_vision", [False, True])
 def test_modelslim_packed_projections_follow_the_model_namespace(use_vision):
-    text = Glm54TextConfig(
+    text = GlmLoopTextConfig(
         num_hidden_layers=6, loop_prelude_layers=2, loop_layers=2, loop_coda_layers=2, first_k_dense_replace=2
     )
-    config = Glm54Config(text_config=text) if use_vision else text
+    config = GlmLoopConfig(text_config=text) if use_vision else text
     model_cls = multimodal.Glm54ForConditionalGeneration if use_vision else Glm54ForCausalLM
     quant_description = {
         "model.language_model.layers.0.self_attn.q_a_proj.weight": "W8A8_DYNAMIC",
@@ -280,7 +280,7 @@ def test_modelslim_packed_projections_follow_the_model_namespace(use_vision):
 
 
 def test_default_loop_config_expands_once_and_preserves_physical_layers():
-    outer = Glm54Config()
+    outer = GlmLoopConfig()
     text = outer.text_config
     assert text.num_hidden_layers == 78
     assert (text.loop_prelude_layers, text.loop_layers, text.loop_cycles, text.loop_coda_layers) == (26, 28, 2, 24)
@@ -319,12 +319,12 @@ def test_default_loop_config_expands_once_and_preserves_physical_layers():
 )
 def test_loop_rejects_unsupported_architecture(overrides, message):
     with pytest.raises(ValueError, match=message):
-        Glm54TextConfig(**overrides)
+        GlmLoopTextConfig(**overrides)
 
 
 def test_loop_requires_an_integer_q_lora_rank():
     with pytest.raises(StrictDataclassFieldValidationError, match="q_lora_rank"):
-        Glm54TextConfig(q_lora_rank=None)
+        GlmLoopTextConfig(q_lora_rank=None)
 
 
 @pytest.mark.parametrize(
@@ -340,7 +340,7 @@ def test_loop_requires_an_integer_q_lora_rank():
 )
 def test_loop_requires_full_interleaved_mrope(parameters):
     with pytest.raises(ValueError, match="mrope_section|default RoPE"):
-        Glm54TextConfig(rope_parameters={"rope_type": "default", "rope_theta": 1_000_000, **parameters})
+        GlmLoopTextConfig(rope_parameters={"rope_type": "default", "rope_theta": 1_000_000, **parameters})
 
 
 def test_config_registration_loads_nested_checkpoint_types(tmp_path):
@@ -348,7 +348,7 @@ def test_config_registration_loads_nested_checkpoint_types(tmp_path):
 
     from vllm_ascend.patch.platform import patch_glm54_config
 
-    config = Glm54Config(
+    config = GlmLoopConfig(
         text_config={
             "num_hidden_layers": 3,
             "loop_prelude_layers": 1,
@@ -361,7 +361,7 @@ def test_config_registration_loads_nested_checkpoint_types(tmp_path):
     )
     config.save_pretrained(tmp_path)
     loaded = AutoConfig.from_pretrained(tmp_path)
-    assert isinstance(loaded, Glm54Config)
+    assert isinstance(loaded, GlmLoopConfig)
     assert loaded.text_config.index_topk_pattern == "FSF"
     assert loaded.text_config.num_hidden_layers == 3
     assert loaded.vision_config.depth == 24

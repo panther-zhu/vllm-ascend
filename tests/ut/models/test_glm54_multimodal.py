@@ -21,7 +21,7 @@ from vllm.multimodal.parse import ImageSize
 from vllm_ascend.models.glm5next import multimodal as glm5next_mm
 from vllm_ascend.models.glm5next.processor import Glm5NextImageProcessor, Glm5NextVideoProcessor
 from vllm_ascend.models.glm54 import multimodal as glm54_mm
-from vllm_ascend.models.glm54.config import Glm54Config
+from vllm_ascend.models.glm54.config import GlmLoopConfig
 from vllm_ascend.models.glm54.multimodal import Glm54ForConditionalGeneration, Glm54ProcessingInfo
 
 
@@ -60,7 +60,7 @@ def _make_processing_info(
         image_processor=image_processor,
         video_processor=video_processor,
     )
-    hf_config = Glm54Config(
+    hf_config = GlmLoopConfig(
         vision_config={
             "patch_size": 14,
             "spatial_merge_size": 2,
@@ -304,7 +304,7 @@ def test_glm54_wrapper_protocols_weight_mapping_and_device_norm(monkeypatch, tmp
     monkeypatch.setattr(glm54_mm, "Glm54VisionTransformer", fake_tower)
     monkeypatch.setattr(glm54_mm, "init_vllm_registered_model", lambda **kwargs: language)
 
-    config = Glm54Config(
+    config = GlmLoopConfig(
         text_config={"hidden_size": 6144},
         vision_config={"depth": 24, "hidden_size": 1024, "rms_norm_eps": 1e-5},
     )
