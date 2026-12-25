@@ -31,7 +31,14 @@ from vllm_ascend.models.glm54.attention import Glm54SFAImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import Glm54Layout
-from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, LoopKVCache, interleaved_rope, use_model_rope
+from vllm_ascend.models.glm54.loop import (
+    DampGate,
+    LoopAttention,
+    LoopKVCache,
+    interleaved_rope,
+    mrope_axis_map,
+    use_model_rope,
+)
 from vllm_ascend.models.glm54.model import Glm54Model, expand_loop_moe_calls
 from vllm_ascend.ops import mla
 from vllm_ascend.ops.mla import mla_forward
@@ -409,6 +416,23 @@ def make_metadata(count):
         sin=None,
     )
     return AscendSFAMetadata(**common, num_input_tokens=count, seq_lens_cpu=None), AscendSFAIndexerMetadata(**common)
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_interleaved_rope_uses_checkpoint_axis_order(multimodal):
+    positions = torch.tensor([0, 1, 127, 512, 6678, 7941, 134999])
+    if multimodal:
+        positions = torch.stack((positions, positions + 17, positions + 63))
+    frequency = 8000000 ** (-torch.arange(0, 64, 2).float() / 64)
+    axes = torch.tensor(mrope_axis_map([8, 12, 12]))
+    cos, sin = interleaved_rope(positions, frequency, axes, torch.bfloat16)
+
+    # After eight complete triples, only the height and width axes have lanes left.
+    expected_axes = [0, 1, 2] * 8 + [1, 1, 2, 1, 1, 2, 2, 2]
+    coords = positions if multimodal else positions.expand(3, -1)
+    phase = coords[expected_axes].T.float() * frequency
+    for actual, expected in ((cos, phase.cos()), (sin, phase.sin())):
+        torch.testing.assert_close(actual, expected.repeat(1, 2)[:, None, None, :].bfloat16())
 
 
 def test_model_rope_shares_group_metadata_without_overwriting_runner_buffers():
