@@ -20,7 +20,7 @@ from vllm_ascend.models.glm5next.multimodal import (
     Glm5NextProcessingInfo,
     Glm5NextVisionTransformer,
 )
-from vllm_ascend.models.glm54.model import Glm54ForCausalLM, check_cycle_gate_weights
+from vllm_ascend.models.glm54.model import Glm54ForCausalLM
 
 
 class Glm54VisionTransformer(Glm5NextVisionTransformer):
@@ -185,17 +185,13 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
                 prefix=maybe_prefix(prefix, "language_model"),
                 architectures=["GlmLoopForCausalLM"],
             )
-        # The outer loader can pass multiple disjoint groups to the language model.
-        self.language_model.validate_gate_weights_on_load = False
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
         self.set_moe_parameters()
 
     def load_weights(self, weights):
         if get_current_hardware_profile().skip_standalone_mtp_rotation_weight:
             weights = ((name, tensor) for name, tensor in weights if name != "rot.weight")
-        loaded = super().load_weights(weights)
-        check_cycle_gate_weights(loaded, self.language_model.model.loop_layout.cycles, prefix="language_model.")
-        return loaded
+        return super().load_weights(weights)
 
     def set_moe_parameters(self):
         for attribute in (

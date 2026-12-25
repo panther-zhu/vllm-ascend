@@ -3,13 +3,15 @@
 from copy import deepcopy
 
 import torch
-from transformers import PretrainedConfig
+from transformers import GlmMoeDsaConfig, PreTrainedConfig
 from vllm.config import CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
+
+GLM54_INDEX_TOPK = 2048
 
 
 def _validate_loop_config(config) -> Glm54Layout:
@@ -20,14 +22,47 @@ def _validate_loop_config(config) -> Glm54Layout:
     window = getattr(config, "loop_swa_window", None)
     if type(window) is not int or window <= 0:
         raise ValueError("GLM-5.4 requires a positive integer window size")
+    if config.index_topk != GLM54_INDEX_TOPK:
+        raise ValueError(f"GLM-5.4 requires index_topk={GLM54_INDEX_TOPK}")
+    if config.n_group != 1 or config.topk_group != 1 or not config.norm_topk_prob:
+        raise ValueError("GLM-5.4 requires a single expert group with normalized Top-K weights")
+    if not config.q_lora_rank or config.qk_rope_head_dim <= 0 or config.qk_rope_head_dim % 2:
+        raise ValueError("GLM-5.4 requires Q-LoRA and a positive even qk_rope_head_dim")
+    if (
+        config.position_embedding_type != "mrope-interleave"
+        or not config.rope_interleave
+        or not config.indexer_rope_interleave
+    ):
+        raise ValueError("GLM-5.4 requires interleaved MRoPE for attention and indexers")
+    rope = config.rope_parameters or {}
+    if rope.get("rope_type") != "default" or rope.get("partial_rotary_factor", 1.0) != 1.0:
+        raise ValueError("GLM-5.4 requires default RoPE over the full qk_rope_head_dim")
+    sections = rope.get("mrope_section")
+    if (
+        not isinstance(sections, (list, tuple))
+        or len(sections) != 3
+        or any(type(width) is not int or width <= 0 for width in sections)
+        or sum(sections) * 2 != config.qk_rope_head_dim
+    ):
+        raise ValueError("GLM-5.4 mrope_section requires three positive widths totaling qk_rope_head_dim / 2")
     return layout
 
 
-class Glm54TextConfig(PretrainedConfig):
+class Glm54TextConfig(GlmMoeDsaConfig):
     model_type = "glm_loop_text"
     base_config_key = "text_config"
     ignore_keys_at_rope_validation = {"mrope_section"}
     ascend_kv_cache_config_builder_cls = "vllm_ascend.models.glm54.cache_config.Glm54KVCacheConfigBuilder"
+
+    loop_prelude_layers: int = 26
+    loop_layers: int = 28
+    loop_cycles: int = 2
+    loop_coda_layers: int = 24
+    loop_swa_window: int = 128
+    num_nextn_predict_layers: int = 1
+    position_embedding_type: str = "mrope-interleave"
+    rope_interleave: bool = True
+    indexer_rope_interleave: bool = True
 
     @staticmethod
     def get_ascend_mla_backends():
@@ -40,66 +75,87 @@ class Glm54TextConfig(PretrainedConfig):
 
         return Glm54ModelSlimMapper(layout=Glm54Layout.from_config(self))
 
-    def __init__(self, **kwargs):
+    def __post_init__(self, **kwargs):
         kwargs.pop("swiglu_limit", None)
-        kwargs.setdefault("position_embedding_type", "mrope-interleave")
-        kwargs.setdefault("rope_interleave", True)
-        kwargs.setdefault("indexer_rope_interleave", True)
         kwargs.setdefault("scoring_func", "sigmoid")
         kwargs.setdefault("topk_method", "noaux_tc")
         kwargs.setdefault("moe_router_dtype", "float32")
-        if kwargs.get("rope_parameters") is None and kwargs.get("rope_scaling") is None:
-            kwargs["rope_parameters"] = {"rope_type": "default", "rope_theta": 1_000_000, "mrope_section": [8, 12, 12]}
-        super().__init__(**kwargs)
-        if hasattr(self, "num_hidden_layers"):
-            physical_layers = getattr(self, "loop_physical_num_hidden_layers", self.num_hidden_layers)
-            if getattr(self, "indexer_types", None) is None:
-                self.indexer_types = ["full"] * physical_layers
-            if (
-                len(self.indexer_types) != physical_layers
-                or not self.indexer_types
-                or self.indexer_types[0] != "full"
-                or any(kind not in ("full", "shared") for kind in self.indexer_types)
-            ):
-                raise ValueError(
-                    "GLM-5.4 requires one full/shared indexer entry per physical layer, starting with full"
-                )
-            self.index_topk_pattern = "".join("F" if kind == "full" else "S" for kind in self.indexer_types)
-            mlp_types = getattr(self, "mlp_layer_types", None)
-            if mlp_types is not None:
-                dense = next((i for i, kind in enumerate(mlp_types) if kind != "dense"), len(mlp_types))
-                if list(mlp_types) != ["dense"] * dense + ["sparse"] * (physical_layers - dense):
-                    raise ValueError("GLM-5.4 requires a dense prefix followed by MoE layers")
-                if dense > getattr(self, "loop_prelude_layers", physical_layers):
-                    raise ValueError("GLM-5.4 requires the shared loop region to follow the dense prefix")
-                self.first_k_dense_replace = dense
+        if self.rope_parameters is None and kwargs.get("rope_scaling") is None:
+            self.rope_parameters = {"rope_type": "default", "rope_theta": 1_000_000, "mrope_section": [8, 12, 12]}
+        physical = kwargs.get("loop_physical_num_hidden_layers", self.num_hidden_layers)
+        if self.indexer_types is None:
+            self.indexer_types = ["full"] * physical
+        if self.mlp_layer_types is None:
+            dense = min(self.first_k_dense_replace, physical)
+            self.mlp_layer_types = ["dense"] * dense + ["sparse"] * (physical - dense)
+        super().__post_init__(**kwargs)
+        _validate_loop_config(self)
+        if (
+            len(self.indexer_types) != physical
+            or self.indexer_types[0] != "full"
+            or any(kind not in ("full", "shared") for kind in self.indexer_types)
+        ):
+            raise ValueError("GLM-5.4 requires one full/shared indexer entry per physical layer, starting with full")
+        self.index_topk_pattern = "".join("F" if kind == "full" else "S" for kind in self.indexer_types)
+        dense = next((i for i, kind in enumerate(self.mlp_layer_types) if kind != "dense"), len(self.mlp_layer_types))
+        if list(self.mlp_layer_types) != ["dense"] * dense + ["sparse"] * (physical - dense):
+            raise ValueError("GLM-5.4 requires a dense prefix followed by MoE layers")
+        if dense > self.loop_prelude_layers:
+            raise ValueError("GLM-5.4 requires the shared loop region to follow the dense prefix")
+        self.first_k_dense_replace = dense
 
 
-class Glm54VisionConfig(PretrainedConfig):
+class Glm54VisionConfig(PreTrainedConfig):
     model_type = "glm_loop_vision"
     base_config_key = "vision_config"
+    default_rope_type = "axial"
     attribute_map = {"num_attention_heads": "num_heads"}
 
-    def __init__(self, **kwargs):
+    depth: int = 24
+    hidden_size: int = 1024
+    hidden_act: str = "silu"
+    attention_bias: bool = True
+    attention_dropout: float = 0.0
+    num_heads: int = 16
+    in_channels: int = 3
+    image_size: int | list[int] | tuple[int, int] = 336
+    patch_size: int | list[int] | tuple[int, int] = 14
+    rms_norm_eps: float = 1e-5
+    spatial_merge_size: int = 2
+    temporal_patch_size: int | list[int] | tuple[int, int] = 2
+    out_hidden_size: int = 1536
+    intermediate_size: int = 4096
+    initializer_range: float = 0.02
+    rope_parameters: dict | None = None
+    projection_intermediate_size: int = 10240
+
+    def __post_init__(self, **kwargs):
         kwargs.pop("swiglu_limit", None)
-        kwargs.setdefault("rms_norm_eps", 1e-5)
-        super().__init__(**kwargs)
+        super().__post_init__(**kwargs)
 
 
-class Glm54Config(PretrainedConfig):
+class Glm54Config(PreTrainedConfig):
     model_type = "glm_loop"
     sub_configs = {"text_config": Glm54TextConfig, "vision_config": Glm54VisionConfig}
+    keys_to_ignore_at_inference = ["past_key_values"]
 
-    def __init__(self, text_config=None, vision_config=None, **kwargs):
-        super().__init__(**kwargs)
+    image_token_id: int = 154854
+    video_token_id: int = 154855
+    image_start_token_id: int = 154830
+    image_end_token_id: int = 154831
+    video_start_token_id: int = 154832
+    video_end_token_id: int = 154833
+    tie_word_embeddings: bool = False
+
+    def __post_init__(self, text_config=None, vision_config=None, **kwargs):
+        super().__post_init__(**kwargs)
         self.text_config = (
             Glm54TextConfig(**(text_config or {}))
             if text_config is None or isinstance(text_config, dict)
             else text_config
         )
         # Core HiSparse validation and sparse metadata read the outer config.
-        if hasattr(self.text_config, "index_topk"):
-            self.index_topk = self.text_config.index_topk
+        self.index_topk = self.text_config.index_topk
         self.vision_config = (
             Glm54VisionConfig(**(vision_config or {}))
             if vision_config is None or isinstance(vision_config, dict)
@@ -160,12 +216,6 @@ def validate_glm54_config(vllm_config):
     parallel = vllm_config.parallel_config
     if parallel.pipeline_parallel_size != 1:
         raise ValueError("GLM-5.4 currently requires PP=1")
-    if (
-        getattr(config, "position_embedding_type", "mrope-interleave") != "mrope-interleave"
-        or not getattr(config, "rope_interleave", True)
-        or not getattr(config, "indexer_rope_interleave", True)
-    ):
-        raise ValueError("GLM-5.4 requires interleaved MRoPE for attention and indexers")
     if config.num_attention_heads % parallel.tensor_parallel_size:
         raise ValueError("GLM-5.4 attention heads must be divisible by TP size")
     if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
@@ -182,8 +232,8 @@ def validate_glm54_config(vllm_config):
             raise ValueError("GLM-5.4 INT8 KV requires the standard device adaptor")
         if (config.kv_lora_rank, config.qk_rope_head_dim) != (512, 64):
             raise ValueError("GLM-5.4 INT8 KV requires latent512/RoPE64")
-    if model.dtype != torch.bfloat16 or not config.q_lora_rank or not config.qk_rope_head_dim:
-        raise ValueError("GLM-5.4 requires BF16 with Q-LoRA and RoPE")
+    if model.dtype != torch.bfloat16:
+        raise ValueError("GLM-5.4 requires BF16")
     if vllm_config.speculative_config is not None:
         raise ValueError("GLM-5.4 text generation does not support speculative decoding")
     if vllm_config.kv_transfer_config is not None:

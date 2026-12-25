@@ -6,8 +6,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from huggingface_hub.errors import StrictDataclassFieldValidationError
 from torch import nn
 from vllm.model_executor.model_loader.utils import configure_quant_config
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -50,6 +52,7 @@ def test_checkpoint_loader_maps_cycle_gates_and_coda_without_loading_mtp_as_targ
             (f"loop_region_gate_1_{cycle}.bias", torch.tensor([cycle + 0.25])),
         ]
     loaded = model.load_weights(iter(weights))
+    finalize_model_weights(model)
     assert loaded == {
         "model.layers.3.weight",
         *(f"model.damp_gates.{cycle}.proj.{param}" for cycle in range(2) for param in ("weight", "bias")),
@@ -58,8 +61,48 @@ def test_checkpoint_loader_maps_cycle_gates_and_coda_without_loading_mtp_as_targ
     for cycle in range(2):
         assert torch.all(model.model.damp_gates[cycle].proj.weight == cycle + 2)
         assert model.model.damp_gates[cycle].proj.bias[0] == cycle + 0.25
+    model.load_weights(iter(weights[:-1]))
     with pytest.raises(ValueError, match="missing cycle gate tensors"):
-        model.load_weights(iter(weights[:-1]))
+        finalize_model_weights(model)
+
+
+@pytest.mark.parametrize("split", [1, 3], ids=["gates-last", "gates-split"])
+def test_cycle_gates_are_checked_once_per_weight_update(checkpoint_language_model, split):
+    model = checkpoint_language_model
+    weights = [
+        ("model.layers.0.weight", torch.ones(4, 4)),
+        ("loop_region_gate_1_0.weight", torch.ones(1, 4)),
+        ("loop_region_gate_1_0.bias", torch.ones(1)),
+        ("loop_region_gate_1_1.weight", torch.ones(1, 4)),
+        ("loop_region_gate_1_1.bias", torch.ones(1)),
+    ]
+    finalize_model_weights(model)
+    model.load_weights(iter(weights[:split]))
+    model.load_weights(iter(weights[split:]))
+    finalize_model_weights(model)
+
+    model.load_weights(iter(weights[:split]))
+    model.load_weights(iter(weights[split:-1]))
+    with pytest.raises(ValueError, match=r"missing cycle gate tensors.*damp_gates\.1\.proj\.bias"):
+        finalize_model_weights(model)
+    model.load_weights(iter(weights[-1:]))
+    with pytest.raises(ValueError, match=r"missing cycle gate tensors.*damp_gates\.0\.proj\.weight"):
+        finalize_model_weights(model)
+
+
+def test_failed_bucket_does_not_supply_gates_to_the_next_update(checkpoint_language_model):
+    model = checkpoint_language_model
+    model.load_weights([("loop_region_gate_1_0.weight", torch.ones(1, 4))])
+
+    def interrupted():
+        yield "loop_region_gate_1_0.bias", torch.ones(1)
+        raise RuntimeError("interrupted transfer")
+
+    with pytest.raises(RuntimeError, match="interrupted transfer"):
+        model.load_weights(interrupted())
+    model.load_weights([("model.layers.0.weight", torch.ones(4, 4))])
+    with pytest.raises(ValueError, match=r"missing cycle gate tensors.*damp_gates\.0\.proj\.weight"):
+        finalize_model_weights(model)
 
 
 @pytest.fixture
@@ -127,6 +170,7 @@ def test_multimodal_loader_checks_cycle_gates_after_interleaved_weight_groups(ch
         ("loop_region_gate_1_1.bias", torch.tensor([1.25])),
     ]
     loaded = model.load_weights(iter(weights))
+    finalize_model_weights(model)
     assert loaded == {
         "visual.weight",
         *(
@@ -139,8 +183,12 @@ def test_multimodal_loader_checks_cycle_gates_after_interleaved_weight_groups(ch
     for cycle, gate in enumerate(model.language_model.model.damp_gates):
         assert torch.all(gate.proj.weight == cycle + 2)
         assert gate.proj.bias[0] == cycle + 0.25
+    model.load_weights(iter(weights[:3]))
+    model.load_weights(iter(weights[3:]))
+    finalize_model_weights(model)
+    model.load_weights(iter(weights[:-1]))
     with pytest.raises(ValueError, match=r"missing cycle gate tensors.*damp_gates\.1\.proj\.bias"):
-        model.load_weights(iter(weights[:-1]))
+        finalize_model_weights(model)
 
 
 @pytest.mark.parametrize("multimodal", [True, False])
@@ -153,8 +201,8 @@ def test_mxfp8_exclusions_are_normalized_before_modelopt(multimodal, explicit):
     }
     if explicit:
         quant["ignored_layers"] = ["lm_head"]
-    text = SimpleNamespace(
-        model_type="glm_loop_text",
+    text = Glm54TextConfig(
+        first_k_dense_replace=1,
         num_hidden_layers=3,
         loop_prelude_layers=1,
         loop_layers=1,
@@ -201,7 +249,9 @@ def test_modelslim_maps_physical_layers_before_indexer_selection(multimodal):
 
 @pytest.mark.parametrize("use_vision", [False, True])
 def test_modelslim_packed_projections_follow_the_model_namespace(use_vision):
-    text = Glm54TextConfig(num_hidden_layers=6, loop_prelude_layers=2, loop_layers=2, loop_cycles=2)
+    text = Glm54TextConfig(
+        num_hidden_layers=6, loop_prelude_layers=2, loop_layers=2, loop_coda_layers=2, first_k_dense_replace=2
+    )
     config = Glm54Config(text_config=text) if use_vision else text
     model_cls = multimodal.Glm54ForConditionalGeneration if use_vision else Glm54ForCausalLM
     quant_description = {
@@ -234,13 +284,84 @@ def test_modelslim_packed_projections_follow_the_model_namespace(use_vision):
         )
 
 
+def test_default_loop_config_expands_once_and_preserves_physical_layers():
+    outer = Glm54Config()
+    text = outer.text_config
+    assert text.num_hidden_layers == 78
+    assert (text.loop_prelude_layers, text.loop_layers, text.loop_cycles, text.loop_coda_layers) == (26, 28, 2, 24)
+    assert text.loop_swa_window == 128
+    assert outer.index_topk == text.index_topk == 2048
+    assert text.n_group == text.topk_group == 1 and text.norm_topk_prob
+    assert text.mlp_layer_types == ["dense"] * 3 + ["sparse"] * 75
+    assert text.rope_parameters["mrope_section"] == [8, 12, 12]
+    assert text.qk_head_dim == 256 and text.head_dim == text.qk_rope_head_dim == 64
+    assert outer.vision_config.depth == 24
+    assert outer.vision_config.patch_size == 14
+    assert (outer.image_token_id, outer.video_token_id) == (154854, 154855)
+    model = SimpleNamespace(hf_config=outer, hf_text_config=text, get_model_arch_config=Mock())
+    for _ in range(2):
+        Glm54ModelConfig.verify_and_update_model_config(model)
+        assert text.num_hidden_layers == 106
+        assert text.loop_physical_num_hidden_layers == len(text.indexer_types) == 78
+        assert text.index_topk_pattern == "F" * 54 + "S" * 28 + "F" * 24
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"index_topk": 1024}, "index_topk=2048"),
+        ({"n_group": 2}, "single expert group"),
+        ({"topk_group": 2}, "single expert group"),
+        ({"norm_topk_prob": False}, "normalized Top-K"),
+        ({"qk_rope_head_dim": 63}, "qk_rope_head_dim"),
+        ({"q_lora_rank": 0}, "Q-LoRA"),
+        ({"rope_interleave": False}, "interleaved MRoPE"),
+        ({"indexer_rope_interleave": False}, "interleaved MRoPE"),
+        ({"num_hidden_layers": 77}, "physical layers"),
+        ({"first_k_dense_replace": 27}, "dense prefix"),
+        ({"indexer_types": ["shared"] * 78}, "starting with full"),
+    ],
+)
+def test_loop_rejects_unsupported_architecture(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        Glm54TextConfig(**overrides)
+
+
+def test_loop_requires_an_integer_q_lora_rank():
+    with pytest.raises(StrictDataclassFieldValidationError, match="q_lora_rank"):
+        Glm54TextConfig(q_lora_rank=None)
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {},
+        {"mrope_section": [0, 16, 16]},
+        {"mrope_section": [16, 16]},
+        {"mrope_section": [8, 12, 11]},
+        {"mrope_section": [8, 12, 12], "partial_rotary_factor": 0.5},
+        {"mrope_section": [8, 12, 12], "rope_type": "linear", "factor": 2.0},
+    ],
+)
+def test_loop_requires_full_interleaved_mrope(parameters):
+    with pytest.raises(ValueError, match="mrope_section|default RoPE"):
+        Glm54TextConfig(rope_parameters={"rope_type": "default", "rope_theta": 1_000_000, **parameters})
+
+
 def test_config_registration_loads_nested_checkpoint_types(tmp_path):
     from transformers import AutoConfig
 
     from vllm_ascend.patch.platform import patch_glm54_config
 
     config = Glm54Config(
-        text_config={"num_hidden_layers": 3, "indexer_types": ["full", "shared", "full"]},
+        text_config={
+            "num_hidden_layers": 3,
+            "loop_prelude_layers": 1,
+            "loop_layers": 1,
+            "loop_coda_layers": 1,
+            "first_k_dense_replace": 1,
+            "indexer_types": ["full", "shared", "full"],
+        },
         vision_config={"depth": 24, "hidden_size": 1024},
     )
     config.save_pretrained(tmp_path)

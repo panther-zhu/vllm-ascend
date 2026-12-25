@@ -162,16 +162,6 @@ class Glm54Model(DeepseekV2Model):
             return self._finish_region(hidden_states, None, num_tokens)
 
 
-def check_cycle_gate_weights(loaded: set[str], cycles: int, prefix: str = "") -> None:
-    required = {
-        f"{prefix}model.damp_gates.{cycle}.proj.{parameter}"
-        for cycle in range(cycles)
-        for parameter in ("weight", "bias")
-    }
-    if missing := required - loaded:
-        raise ValueError(f"GLM-5.4 checkpoint is missing cycle gate tensors: {sorted(missing)}")
-
-
 class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
     model_cls = Glm54Model
     packed_modules_mapping = {
@@ -179,7 +169,7 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
     }
-    validate_gate_weights_on_load = True
+    _loaded_cycle_gates: set[str] | None = None
 
     def set_moe_parameters(self):
         super().set_moe_parameters()
@@ -207,7 +197,26 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
                     name = f"model.damp_gates.{cycle}.proj.{parameter}"
                 yield name, tensor
 
-        loaded = super().load_weights(physical_weights())
-        if self.validate_gate_weights_on_load:
-            check_cycle_gate_weights(loaded, layout.cycles)
+        try:
+            loaded = super().load_weights(physical_weights())
+        except BaseException:
+            self._loaded_cycle_gates = None
+            raise
+        # One weight update may span several buckets or interleaved multimodal groups.
+        if self._loaded_cycle_gates is None:
+            self._loaded_cycle_gates = set()
+        self._loaded_cycle_gates.update(name for name in loaded if name.startswith("model.damp_gates."))
         return loaded
+
+    def process_weights_after_loading(self) -> None:
+        loaded = self._loaded_cycle_gates
+        if loaded is None:
+            return
+        self._loaded_cycle_gates = None
+        required = {
+            f"model.damp_gates.{cycle}.proj.{parameter}"
+            for cycle in range(self.model.loop_layout.cycles)
+            for parameter in ("weight", "bias")
+        }
+        if missing := required - loaded:
+            raise ValueError(f"GLM-5.4 checkpoint is missing cycle gate tensors: {sorted(missing)}")

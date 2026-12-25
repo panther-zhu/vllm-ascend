@@ -47,8 +47,8 @@ def standard_device_profile(monkeypatch):
 def config():
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(
-                model_type="glm_loop_text",
+            hf_config=glm54_config.Glm54TextConfig(
+                first_k_dense_replace=2,
                 loop_prelude_layers=2,
                 loop_layers=2,
                 loop_coda_layers=2,
@@ -190,7 +190,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
 def test_only_loop_sfa_selects_the_window_implementation(monkeypatch, model_type):
     value = config()
     text = (
-        glm54_config.Glm54TextConfig(num_hidden_layers=6)
+        glm54_config.Glm54TextConfig()
         if model_type == "glm_loop_text"
         else SimpleNamespace(model_type=model_type, num_hidden_layers=6)
     )
@@ -475,7 +475,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     value = config()
     text = value.model_config.hf_config
     text.loop_cycles = cycles
-    text.hidden_size, text.vocab_size, text.index_topk = 4, 8, 2
+    text.hidden_size, text.vocab_size = 4, 8
     text.rms_norm_eps = 1e-5
     text.indexer_types = ["full", "shared"] * 3
     value.scheduler_config = SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2)
@@ -625,7 +625,6 @@ def test_decode_graph_preserves_python_loop_execution(monkeypatch):
     text.vocab_size = 8
     text.model_type = "glm_loop"
     text.rms_norm_eps = 1e-5
-    text.index_topk = 2
     text.indexer_types = ["full"] * text.num_hidden_layers
     value.scheduler_config = SimpleNamespace(max_num_batched_tokens=16)
     value.model_config.enforce_eager = False
