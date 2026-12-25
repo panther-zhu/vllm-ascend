@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -15,6 +15,7 @@ from vllm.forward_context import override_forward_context
 from vllm.model_executor import offloader
 from vllm.model_executor.models import deepseek_v2
 
+from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention import sfa_v1
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
@@ -32,6 +33,7 @@ from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, LoopKVCache, interleaved_rope, use_model_rope
 from vllm_ascend.models.glm54.model import Glm54Model, expand_loop_moe_calls
+from vllm_ascend.ops import mla
 from vllm_ascend.ops.mla import mla_forward
 from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
@@ -184,18 +186,54 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
     assert spec.source_layer_index == 2
 
 
-@pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_loop_mtp", "glm_moe_dsa", "deepseek_v32"])
+@pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_moe_dsa", "deepseek_v32"])
 def test_only_loop_sfa_selects_the_window_implementation(monkeypatch, model_type):
     value = config()
-    value.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
+    text = (
+        glm54_config.Glm54TextConfig(num_hidden_layers=6)
+        if model_type == "glm_loop_text"
+        else SimpleNamespace(model_type=model_type, num_hidden_layers=6)
+    )
+    value.model_config.hf_text_config = text
     value.attention_config = SimpleNamespace(hisparse_config=None)
+    value.compilation_config.static_forward_context = {}
+    monkeypatch.setattr(mla, "get_current_vllm_config", lambda: value)
+    monkeypatch.setattr(mla, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(sfa_v1, "get_current_vllm_config", lambda: value)
     monkeypatch.setattr(sfa_v1, "enable_sfa_dcp", lambda config: False)
     monkeypatch.setattr(
         sfa_v1, "get_ascend_config", lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
     )
-    expected = Glm54SFAImpl if model_type.startswith("glm_loop_") else sfa_v1.AscendSFAImpl
-    assert sfa_v1.AscendSFABackend.get_impl_cls() is expected
+    attention, indexer = MagicMock(), MagicMock()
+    monkeypatch.setattr(mla, "AscendMLAAttention", attention)
+    monkeypatch.setattr(mla, "IndexerWrapper", indexer)
+    mla.AscendMultiHeadLatentAttention(4096, 32, 0.125, 128, 64, 128, 1536, 512, MagicMock())
+    backend = attention.call_args.kwargs["attn_backend"]
+    if model_type == "glm_loop_text":
+        assert backend.is_mla() and backend.get_impl_cls() is Glm54SFAImpl
+        assert indexer.call_args.args[-1] is glm54_attention.Glm54IndexerBackend
+    else:
+        assert backend is None and indexer.call_args.args[-1] is None
+        assert sfa_v1.AscendSFABackend.get_impl_cls() is sfa_v1.AscendSFAImpl
+
+
+@pytest.mark.parametrize("model_rope", [True, False])
+def test_sfa_and_indexer_use_the_same_rotary_source(monkeypatch, model_rope):
+    value = config()
+    text = glm54_config.Glm54TextConfig(index_topk=2048)
+    if not model_rope:
+        text.rope_parameters = {"rope_type": "default", "rope_theta": 1000000}
+    value.model_config.hf_text_config = text
+    value.parallel_config.pcp_shard_decode_requests = False
+    value.scheduler_config = SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=16)
+    value.compilation_config.static_forward_context = {"layer": SimpleNamespace(qk_rope_head_dim=64)}
+    monkeypatch.setattr(sfa_v1, "AttentionMaskBuilder", Mock())
+    monkeypatch.setattr(indexer_module, "enable_sfa_dcp_sharded_indexer", lambda _: False)
+    monkeypatch.setattr(indexer_module, "enable_sfa_dcp_replicated_indexer", lambda _: False)
+    monkeypatch.setattr(indexer_module.DeviceOperator, "get_indexer_metadata_config", lambda *args: None)
+    for backend in text.get_ascend_mla_backends():
+        builder = backend.get_builder_cls()(SimpleNamespace(block_size=128), ["layer"], value, torch.device("cpu"))
+        assert builder.use_rope is not model_rope
 
 
 @pytest.fixture

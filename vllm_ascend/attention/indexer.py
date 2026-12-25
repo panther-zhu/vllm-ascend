@@ -58,7 +58,6 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.models.glm54.layout import glm54_checkpoint_prefix, is_glm_loop_sfa, uses_glm54_mrope
 from vllm_ascend.ops.rotary_embedding import apply_indexer_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
@@ -408,22 +407,18 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
         vllm_config = get_current_vllm_config()
-        model_config = vllm_config.model_config
-        text_config = getattr(model_config, "hf_text_config", None)
-        quantization_prefix = glm54_checkpoint_prefix(self.k_cache.prefix, text_config, indexer=True)
-
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(quantization_prefix)
+        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
                 vllm_config.attention_config.indexer_kv_dtype,
-                model_config,
+                vllm_config.model_config,
             )
             if self.c8_k_cache_dtype == torch.float8_e4m3fn:
                 self.c8_k_scale_cache_dtype = torch.float32
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
 
-        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(quantization_prefix)
+        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
@@ -438,17 +433,16 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.k_cache = AscendSFAIndexerCache(self.k_cache, spec, backend_cls=type(self))
         vllm_indexer.k_cache = self.k_cache
 
-        model_type = model_config.hf_config.model_type
-        glm_loop = is_glm_loop_sfa(text_config)
-        self.is_rope_neox_style = not glm_loop and model_type != "glm_moe_dsa"
-        self.use_torch_npu_lightning_indexer = glm_loop or model_type in ("glm_moe_dsa", "kimi_k31")
+        model_type = vllm_config.model_config.hf_config.model_type
+        self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
+        self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa", "kimi_k31"]
 
         # Match the builder's physical PCP setting even for replicated drafts.
         # Step metadata decides whether to gather or trim to the live cache rows.
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
-            type(self) is AscendSFAIndexerBackend
+            self.supports_fused_cache_store()
             and self.pcp_size == 1  # Keep PCP cache gathering and slot remapping on the existing path.
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.int8  # INT8 config uses FP16 scales; C8 may also be FP8.
@@ -486,6 +480,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
+
+    @classmethod
+    def supports_fused_cache_store(cls) -> bool:
+        return cls is AscendSFAIndexerBackend
 
     @property
     def enable_sparse_li_quant(self) -> bool:
@@ -1386,8 +1384,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # Match the logical block size selected for BlockTable.
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
-        text_config = vllm_config.model_config.hf_text_config
-        self.use_rope = getattr(text_config, "index_rope_dim", None) != 0 and not uses_glm54_mrope(text_config)
+        self.use_rope = getattr(vllm_config.model_config.hf_text_config, "index_rope_dim", None) != 0
         scheduler_config = vllm_config.scheduler_config
         self.decode_threshold = 1
         self.speculative_config = vllm_config.speculative_config

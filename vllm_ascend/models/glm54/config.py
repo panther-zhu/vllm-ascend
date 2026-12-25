@@ -27,6 +27,18 @@ class Glm54TextConfig(PretrainedConfig):
     model_type = "glm_loop_text"
     base_config_key = "text_config"
     ignore_keys_at_rope_validation = {"mrope_section"}
+    ascend_kv_cache_config_builder_cls = "vllm_ascend.models.glm54.cache_config.Glm54KVCacheConfigBuilder"
+
+    @staticmethod
+    def get_ascend_mla_backends():
+        from vllm_ascend.models.glm54.attention import Glm54IndexerBackend, Glm54SFABackend
+
+        return Glm54SFABackend, Glm54IndexerBackend
+
+    def get_modelslim_mapper(self):
+        from vllm_ascend.models.glm54.quantization import Glm54ModelSlimMapper
+
+        return Glm54ModelSlimMapper(layout=Glm54Layout.from_config(self))
 
     def __init__(self, **kwargs):
         kwargs.pop("swiglu_limit", None)

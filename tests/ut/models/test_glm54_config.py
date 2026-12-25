@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from torch import nn
+from vllm.model_executor.model_loader.utils import configure_quant_config
 
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -14,6 +15,7 @@ from vllm_ascend.models.glm54 import multimodal
 from vllm_ascend.models.glm54.config import (
     Glm54Config,
     Glm54ModelConfig,
+    Glm54TextConfig,
 )
 from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.model import Glm54ForCausalLM
@@ -172,21 +174,64 @@ def test_mxfp8_exclusions_are_normalized_before_modelopt(multimodal, explicit):
     assert quant["modules_to_not_convert"] == ["model.language_model.layers.2.self_attn.o_proj"]
 
 
-def test_modelslim_resolves_coda_on_physical_checkpoint(monkeypatch):
-    text = SimpleNamespace(
-        model_type="glm_loop_text",
-        loop_physical_num_hidden_layers=78,
-        loop_prelude_layers=26,
-        loop_layers=28,
-        loop_cycles=2,
-    )
-    config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text))
-    monkeypatch.setattr(modelslim_config, "get_current_vllm_config_or_none", lambda: config)
-    physical = "model.language_model.layers.54.self_attn.kv_b_proj"
-    runtime = "model.layers.82.self_attn.kv_b_proj"
-    quant = modelslim_config.AscendModelSlimConfig({physical + ".weight": "FLOAT"})
-    assert quant.quant_prefix_mapper("glm_loop_text", runtime) == physical
-    assert quant.quant_prefix_mapper("glm5_next_text", runtime) == runtime
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_modelslim_maps_physical_layers_before_indexer_selection(multimodal):
+    text = Glm54TextConfig(num_hidden_layers=78, loop_prelude_layers=26, loop_layers=28, loop_cycles=2)
+    config = Glm54Config(text_config=text) if multimodal else text
+    description = {
+        "model.language_model.layers.54.self_attn.kv_b_proj.weight": "FLOAT",
+        "model.layers.26.self_attn.indexer.quant_type": "FLOAT",
+        "language_model.model.layers.54.self_attn.indexer.quant_type": "C8",
+        "model.layers.78.self_attn.indexer.quant_type": "C8",
+        "indexer_quant_type": "C8",
+        "optional": {"version": 1},
+    }
+    quant = modelslim_config.AscendModelSlimConfig(description.copy())
+    quant.maybe_update_config("unused", config)
+    quant.maybe_update_config("unused", config)
+    assert quant.quant_description == {
+        "model.layers.82.self_attn.kv_b_proj.weight": "FLOAT",
+        "model.layers.26.self_attn.indexer.quant_type": "FLOAT",
+        "model.layers.82.self_attn.indexer.quant_type": "C8",
+        "indexer_quant_type": "C8",
+        "optional": {"version": 1},
+    }
+    assert set(quant.indexer_quant_layers) == {26, 82}
+
+
+@pytest.mark.parametrize("use_vision", [False, True])
+def test_modelslim_packed_projections_follow_the_model_namespace(use_vision):
+    text = Glm54TextConfig(num_hidden_layers=6, loop_prelude_layers=2, loop_layers=2, loop_cycles=2)
+    config = Glm54Config(text_config=text) if use_vision else text
+    model_cls = multimodal.Glm54ForConditionalGeneration if use_vision else Glm54ForCausalLM
+    quant_description = {
+        "model.language_model.layers.0.self_attn.q_a_proj.weight": "W8A8_DYNAMIC",
+        "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight": "W8A8_DYNAMIC",
+        "model.language_model.layers.0.self_attn.kv_b_proj.weight": "FLOAT",
+        "model.language_model.layers.0.mlp.gate_proj.weight": "W8A8_DYNAMIC",
+        "model.language_model.layers.0.mlp.up_proj.weight": "W8A8_DYNAMIC",
+        "model.language_model.layers.3.mlp.experts.0.gate_proj.weight": "W8A8_DYNAMIC",
+        "model.language_model.layers.3.mlp.experts.0.up_proj.weight": "W8A8_DYNAMIC",
+        "model.language_model.layers.3.mlp.experts.0.down_proj.weight": "W8A8_DYNAMIC",
+        "lm_head.weight": "FLOAT",
+    }
+    quant = modelslim_config.AscendModelSlimConfig(quant_description)
+    quant.maybe_update_config("unused", config)
+    configure_quant_config(quant, model_cls)
+    prefix = "language_model." if use_vision else ""
+    for name, expected in (
+        ("model.layers.0.self_attn.fused_qkv_a_proj", "W8A8_DYNAMIC"),
+        ("model.layers.0.self_attn.kv_b_proj", None),
+        ("model.layers.0.mlp.gate_up_proj", "W8A8_DYNAMIC"),
+        ("model.layers.3.mlp.experts", "W8A8_DYNAMIC"),
+        ("lm_head", None),
+    ):
+        assert (
+            modelslim_config.get_quant_type_for_layer(
+                quant.quant_description, prefix + name, quant.packed_modules_mapping
+            )
+            == expected
+        )
 
 
 def test_config_registration_loads_nested_checkpoint_types(tmp_path):

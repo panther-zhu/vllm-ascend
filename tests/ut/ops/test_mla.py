@@ -9,12 +9,15 @@ from vllm.model_executor.layers.mla import MLAModules
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from tests.ut.base import TestBase
+from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
     AscendSFAIndexerMetadata,
 )
 from vllm_ascend.attention.sfa_v1 import PreprocessType
+from vllm_ascend.models.glm54.config import Glm54TextConfig
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
+from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 
 
 class TestAscendSFAIndexerBackend(TestBase):
@@ -124,8 +127,7 @@ class TestAscendSFAIndexerBackend(TestBase):
     @patch("vllm_ascend.attention.indexer.get_ascend_config")
     def test_glm54_coda_indexer_uses_checkpoint_layer_for_c8(self, mock_get_ascend_config, mock_get_vllm_config):
         config = mock_get_vllm_config.return_value
-        config.model_config.hf_text_config = SimpleNamespace(
-            model_type="glm_loop_text",
+        config.model_config.hf_text_config = Glm54TextConfig(
             num_hidden_layers=106,
             loop_physical_num_hidden_layers=78,
             loop_prelude_layers=26,
@@ -136,23 +138,30 @@ class TestAscendSFAIndexerBackend(TestBase):
         config.model_config.dtype = torch.bfloat16
         config.parallel_config.prefill_context_parallel_size = 1
         config.parallel_config.decode_context_parallel_size = 1
-        config.cache_config.cache_dtype = "fp8"
-        config.attention_config.indexer_kv_dtype = "fp8"
-        indexer = self._make_vllm_indexer()
-        indexer.k_cache.prefix = "language_model.model.layers.102.self_attn.indexer.k_cache"
         quantization = mock_get_ascend_config.return_value
         quantization.is_sparse_li_c4_layer.return_value = False
-        quantization.is_sparse_li_c8_layer.side_effect = (
-            lambda name: name == "language_model.model.layers.74.self_attn.indexer.k_cache"
+        quant = AscendModelSlimConfig({"model.language_model.layers.74.self_attn.indexer.quant_type": "INT8_DYNAMIC"})
+        quant.maybe_update_config("unused", config.model_config.hf_text_config)
+        ids, names = AscendConfig._parse_sparse_li_layers_from_quant_config(quant, ("INT8_DYNAMIC",))
+        quantization.is_sparse_li_c8_layer.side_effect = lambda name: AscendConfig._is_sparse_li_layer(
+            name, True, True, names, ids
         )
 
         from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 
-        with patch.dict(STR_DTYPE_TO_TORCH_DTYPE, {"fp8": torch.float8_e4m3fn}):
-            backend = AscendSFAIndexerBackend(indexer, qk_rope_head_dim=64)
-
-        self.assertTrue(backend.enable_sparse_li_c8)
-        self.assertEqual(backend.k_cache.prefix, "language_model.model.layers.102.self_attn.indexer.k_cache")
+        prefix = "language_model.model.layers.102.self_attn.indexer.k_cache"
+        _, backend_cls = config.model_config.hf_text_config.get_ascend_mla_backends()
+        for dtype, torch_dtype in (("fp8", torch.float8_e4m3fn), ("int8", torch.int8)):
+            with self.subTest(dtype=dtype), patch.dict(STR_DTYPE_TO_TORCH_DTYPE, {dtype: torch_dtype}):
+                config.cache_config.cache_dtype = config.attention_config.indexer_kv_dtype = dtype
+                indexer = self._make_vllm_indexer()
+                indexer.k_cache.prefix = prefix
+                backend = IndexerWrapper(indexer, 64, backend_cls).impl
+                self.assertFalse(backend.is_rope_neox_style)
+                self.assertTrue(backend.use_torch_npu_lightning_indexer)
+                self.assertTrue(backend.enable_sparse_li_c8)
+                self.assertEqual(backend._use_fused_cache_store, dtype == "int8")
+                self.assertEqual(backend.k_cache.prefix, prefix)
 
     def test_num_cache_tensors(self):
         indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)

@@ -70,7 +70,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     OFFLOAD_V_CACHE_NPU_INDEX,
 )
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.models.glm54.layout import is_glm_loop_sfa, uses_glm54_mrope
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import apply_mla_rope, get_cos_and_sin_mla
@@ -561,10 +560,6 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
 
             return AscendSFADCPImpl
-        if is_glm_loop_sfa(getattr(get_current_vllm_config().model_config, "hf_text_config", None)):
-            from vllm_ascend.models.glm54.attention import Glm54SFAImpl
-
-            return Glm54SFAImpl
         return AscendSFAImpl
 
     @classmethod
@@ -704,8 +699,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
 
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
         self.nope = layer.qk_rope_head_dim == 0
-        text_config = vllm_config.model_config.hf_text_config
-        self.use_rope = not (getattr(text_config, "mla_use_nope", False) or uses_glm54_mrope(text_config))
+        self.use_rope = not getattr(vllm_config.model_config.hf_text_config, "mla_use_nope", False)
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests

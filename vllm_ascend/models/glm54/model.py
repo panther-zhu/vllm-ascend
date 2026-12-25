@@ -11,14 +11,12 @@ from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 from vllm_ascend.models.glm54.config import validate_glm54_config
-from vllm_ascend.models.glm54.layout import expand_glm54_config, remap_glm54_weight_name
+from vllm_ascend.models.glm54.layout import expand_glm54_config, normalize_glm54_weight_name, remap_glm54_weight_name
 from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, register_mrope, use_model_rope
 
 
 def map_glm54_checkpoint_weight(name, tensor, quant_config):
-    if name.startswith("model.language_model."):
-        name = "model." + name.removeprefix("model.language_model.")
-    name = name.replace(".self_attn.indexers_proj.", ".self_attn.indexer.weights_proj.")
+    name = normalize_glm54_weight_name(name)
     # Ascend's MXFP8 linear and MoE loaders name their UE8M0 parameter weight_scale.
     if name.endswith(".weight_scale_inv") and quant_config is not None:
         if quant_config.get_name() in ("mxfp8", "modelopt_mxfp8"):
@@ -176,6 +174,11 @@ def check_cycle_gate_weights(loaded: set[str], cycles: int, prefix: str = "") ->
 
 class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
     model_cls = Glm54Model
+    packed_modules_mapping = {
+        **AscendGlmMoeDsaForCausalLM.packed_modules_mapping,
+        "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
+        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+    }
     validate_gate_weights_on_load = True
 
     def set_moe_parameters(self):

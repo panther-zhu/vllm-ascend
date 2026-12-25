@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 from vllm_ascend.models.glm54.layout import (
     expand_glm54_config,
-    glm54_checkpoint_prefix,
     map_quantization_layers,
     remap_glm54_weight_name,
 )
@@ -63,20 +62,3 @@ def test_quantization_exclusions_expand_shared_slots_and_restore_physical_draft_
     expand_glm54_config(config)
     assert config.quantization_config == expanded
     assert map_quantization_layers(expanded, layout, expand=False) == original
-
-
-def test_indexer_checkpoint_prefix_only_maps_target_coda():
-    config = SimpleNamespace(
-        model_type="glm_loop_text", num_hidden_layers=78, loop_prelude_layers=26, loop_layers=28, loop_cycles=2
-    )
-    prefix = "model.layers.82.self_attn.indexer.k_cache"
-    assert glm54_checkpoint_prefix(prefix, config, indexer=True) == "model.layers.54.self_attn.indexer.k_cache"
-    assert glm54_checkpoint_prefix("model.layers.54.mlp.experts", config) == "model.layers.54.mlp.experts"
-    expand_glm54_config(config)
-    assert glm54_checkpoint_prefix("model.layers.54.mlp.experts", config) == "model.layers.26.mlp.experts"
-    assert glm54_checkpoint_prefix("model.layers.82.mlp.experts", config) == "model.layers.54.mlp.experts"
-    for slot in (26, 54, 81, 106):
-        other_prefix = f"model.layers.{slot}.self_attn.indexer.k_cache"
-        assert glm54_checkpoint_prefix(other_prefix, config, indexer=True) == other_prefix
-    assert glm54_checkpoint_prefix(prefix, SimpleNamespace(model_type="glm_loop_mtp"), indexer=True) == prefix
-    assert glm54_checkpoint_prefix(prefix, None, indexer=True) == prefix

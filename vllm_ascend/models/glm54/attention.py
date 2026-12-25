@@ -4,9 +4,11 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.forward_context import get_forward_context
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
-from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, AscendSFAMetadata, AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.c8 import compact_c8_indices
@@ -49,6 +51,61 @@ def _sfa_indices(indices: torch.Tensor) -> torch.Tensor:
     if padding:
         indices = F.pad(indices, (0, padding), value=-1)
     return indices.unsqueeze(1)
+
+
+def _uses_model_rope(vllm_config):
+    return "mrope_section" in (vllm_config.model_config.hf_text_config.rope_parameters or {})
+
+
+class Glm54IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
+
+
+class Glm54IndexerBackend(AscendSFAIndexerBackend):
+    supports_unified_kv_cache = True
+
+    def __init__(self, vllm_indexer, qk_rope_head_dim):
+        super().__init__(vllm_indexer, qk_rope_head_dim)
+        self.is_rope_neox_style = False
+        self.use_torch_npu_lightning_indexer = True
+
+    @classmethod
+    def supports_fused_cache_store(cls) -> bool:
+        return True
+
+    @staticmethod
+    def get_builder_cls():
+        return Glm54IndexerMetadataBuilder
+
+
+class Glm54SFAMetadataBuilder(AscendSFAMetadataBuilder):
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
+        self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
+
+
+class Glm54SFABackend(AscendSFABackend):
+    supports_unified_kv_cache = True
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    @classmethod
+    def is_mla(cls) -> bool:
+        return True
+
+    @staticmethod
+    def get_builder_cls():
+        return Glm54SFAMetadataBuilder
+
+    @classmethod
+    def get_impl_cls(cls):
+        if super().get_impl_cls() is not AscendSFAImpl:
+            raise ValueError("GLM-5.4 requires local SFA without KV offload or context parallelism")
+        return Glm54SFAImpl
 
 
 class Glm54SFAImpl(AscendSFAImpl):

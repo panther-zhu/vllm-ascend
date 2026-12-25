@@ -6,14 +6,6 @@ from dataclasses import dataclass
 import regex as re
 
 
-def is_glm_loop_sfa(text_config) -> bool:
-    return getattr(text_config, "model_type", None) in ("glm_loop_text", "glm_loop_mtp")
-
-
-def uses_glm54_mrope(text_config) -> bool:
-    return is_glm_loop_sfa(text_config) and "mrope_section" in (getattr(text_config, "rope_parameters", None) or {})
-
-
 @dataclass(frozen=True)
 class Glm54Layout:
     start: int
@@ -62,23 +54,6 @@ class Glm54Layout:
         return layout
 
 
-def glm54_checkpoint_prefix(prefix: str, config, *, indexer: bool = False) -> str:
-    if getattr(config, "model_type", None) != "glm_loop_text":
-        return prefix
-    if not indexer and not hasattr(config, "loop_physical_num_hidden_layers"):
-        return prefix
-    layout = Glm54Layout.from_config(config)
-
-    def remap(match):
-        slot = int(match[2])
-        # Only first-pass layers and the coda own indexers.
-        if indexer and not layout.coda_start <= slot < layout.effective_layers:
-            return match[0]
-        return f"{match[1]}{layout.physical_layer(slot)}"
-
-    return re.sub(r"(layers\.)([0-9]+)(?=\.)", remap, prefix, count=1)
-
-
 def map_quantization_layers(quant, layout, *, expand):
     quant = deepcopy(quant)
     for key in ("ignored_layers", "modules_to_not_convert"):
@@ -120,6 +95,14 @@ def expand_glm54_config(config, layout: Glm54Layout | None = None) -> Glm54Layou
             physical[: layout.first_loop_end] + "S" * layout.coda_shift + physical[layout.first_loop_end :]
         )
     return layout
+
+
+def normalize_glm54_weight_name(name):
+    for prefix in ("model.language_model.", "language_model.model."):
+        if name.startswith(prefix):
+            name = "model." + name.removeprefix(prefix)
+            break
+    return name.replace(".self_attn.indexers_proj.", ".self_attn.indexer.weights_proj.")
 
 
 def remap_glm54_weight_name(name, layout):

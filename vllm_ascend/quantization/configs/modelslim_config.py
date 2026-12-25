@@ -43,7 +43,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbed
 from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.models.glm54.layout import glm54_checkpoint_prefix
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     C8_MXFP_KV_CACHE_DTYPE,
@@ -186,11 +185,6 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
         "fused_qkvbfg_a_proj": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
-    },
-    "glm_loop": {
-        "gate_up_proj": ["gate_proj", "up_proj"],
-        "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
-        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
     },
     "glm5_next_mtp": {
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -812,11 +806,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             )
             prefix = hf_to_vllm_mapper._map_name(prefix)
 
-        if model_type in ("glm_loop", "glm_loop_text"):
-            model = getattr(get_current_vllm_config_or_none(), "model_config", None)
-            prefix = glm54_checkpoint_prefix(prefix, getattr(model, "hf_text_config", None))
-
-        if model_type in ("glm5_next", "glm5_next_text", "glm_loop", "glm_loop_text"):
+        if model_type in ("glm5_next", "glm5_next_text"):
             candidate = None
             if prefix.startswith("language_model.model."):
                 candidate = prefix.replace(
@@ -836,7 +826,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 if self._has_quant_weight(candidate):
                     return candidate
 
-        if model_type in ("glm5_next_mtp", "glm_loop", "glm_loop_text") and prefix.startswith("model.layers."):
+        if model_type == "glm5_next_mtp" and prefix.startswith("model.layers."):
             candidate = prefix.replace(
                 "model.layers.",
                 "model.language_model.layers.",
@@ -875,10 +865,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         # reads to pick its packing branch. Work on a private copy instead.
         self.packed_modules_mapping = deepcopy(self.packed_modules_mapping)
         # Only update packed_modules_mapping if the upstream model definition not satisfies our scenario.
-        mapping_model_type = {
-            "glm5_next_text": "glm5_next",
-            "glm_loop_text": "glm_loop",
-        }.get(model_type, model_type)
+        mapping_model_type = "glm5_next" if model_type == "glm5_next_text" else model_type
         if mapping_model_type in UPDATED_PACKED_MODULES_MAPPING:
             self.packed_modules_mapping.update(UPDATED_PACKED_MODULES_MAPPING[mapping_model_type])
         if model_type in ("kimi_k3", "kimi_linear"):
@@ -1214,12 +1201,15 @@ class AscendModelSlimConfig(QuantizationConfig):
             revision: Optional revision (branch, tag, or commit hash) for
                 remote repos.
         """
-        from vllm_ascend.quantization.utils import get_model_file
+        if not self.quant_description:
+            self._load_quant_description(model_name, revision)
+        text_config = getattr(hf_config, "text_config", hf_config)
+        get_mapper = getattr(type(text_config), "get_modelslim_mapper", None)
+        if get_mapper is not None and not self._mapper_applied:
+            self.apply_vllm_mapper(get_mapper(text_config))
 
-        # If quant_description is already populated (e.g. from from_config()),
-        # there is nothing to do.
-        if self.quant_description:
-            return
+    def _load_quant_description(self, model_name: str, revision: str | None) -> None:
+        from vllm_ascend.quantization.utils import get_model_file
 
         # Try to get the config file (local or remote)
         config_path = get_model_file(model_name, MODELSLIM_CONFIG_FILENAME, revision=revision)

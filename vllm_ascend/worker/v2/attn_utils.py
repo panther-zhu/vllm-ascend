@@ -97,7 +97,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import align_memory
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec, allocate_glm54_cache
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
@@ -1689,28 +1688,20 @@ def allocate_kv_cache_main(
     if get_kvpp_allocation_plan(kv_cache_config) is not None:
         raise ValueError("KVPP requires unified KV cache allocation.")
 
-    if any(isinstance(group.kv_cache_spec, Glm54WindowCacheSpec) for group in attn_groups):
-        caches = allocate_glm54_cache(
-            kv_cache_config,
-            _runtime_cache_groups(attn_groups, kernel_block_sizes),
-            lambda size: _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, device),
-            create_contiguous_cache_component_views,
-        )
-    else:
-        raw_tensors = _allocate_kv_cache(
-            kv_cache_config,
-            shared_layers=shared_layers,
-            device=device,
-        )
+    raw_tensors = _allocate_kv_cache(
+        kv_cache_config,
+        shared_layers=shared_layers,
+        device=device,
+    )
 
-        caches = _reshape_kv_cache_v2(
-            attn_groups=attn_groups,
-            kv_cache_raw_tensors=raw_tensors,
-            cache_dtype=vllm_config.cache_config.cache_dtype,
-            kernel_block_sizes=kernel_block_sizes,
-            shared_kv_cache_layers=shared_layers,
-            kv_cache_config=kv_cache_config,
-        )
+    caches = _reshape_kv_cache_v2(
+        attn_groups=attn_groups,
+        kv_cache_raw_tensors=raw_tensors,
+        cache_dtype=vllm_config.cache_config.cache_dtype,
+        kernel_block_sizes=kernel_block_sizes,
+        shared_kv_cache_layers=shared_layers,
+        kv_cache_config=kv_cache_config,
+    )
     if vllm_version_is("0.35.0"):
         return caches
     group_sizes = tuple(

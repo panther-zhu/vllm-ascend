@@ -20,7 +20,7 @@ from vllm_ascend.models.glm5next.multimodal import (
     Glm5NextProcessingInfo,
     Glm5NextVisionTransformer,
 )
-from vllm_ascend.models.glm54.model import check_cycle_gate_weights
+from vllm_ascend.models.glm54.model import Glm54ForCausalLM, check_cycle_gate_weights
 
 
 class Glm54VisionTransformer(Glm5NextVisionTransformer):
@@ -159,10 +159,7 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
             "loop_region_gate_": "language_model.loop_region_gate_",
         }
     )
-    packed_modules_mapping = {
-        "gate_up_proj": ["gate_proj", "up_proj"],
-        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
-    }
+    packed_modules_mapping = Glm54ForCausalLM.packed_modules_mapping
 
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)
@@ -194,7 +191,7 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
         self.set_moe_parameters()
 
     def load_weights(self, weights):
-        if get_current_hardware_profile().skip_glm54_target_rot_weight:
+        if get_current_hardware_profile().skip_standalone_mtp_rotation_weight:
             weights = ((name, tensor) for name, tensor in weights if name != "rot.weight")
         loaded = super().load_weights(weights)
         check_cycle_gate_weights(loaded, self.language_model.model.loop_layout.cycles, prefix="language_model.")

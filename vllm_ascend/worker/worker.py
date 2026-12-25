@@ -960,14 +960,13 @@ class NPUWorker(GPUWorker):
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
         if not kv_cache_groups or get_shared_backing_layers(kv_cache_groups):
             return available_memory
-        # The DSV4/V4.1, GLM-Next and GLM-5.4 planners already account for shared
+        # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
         # physical storage across all groups. Their budgets must not take the
         # generic per-layer scale, including when the runner uses sparse SFA.
         for group in kv_cache_groups:
             specs = get_group_layer_layouts(group).values()
             if any(
-                getattr(spec, "model_version", None) in {"deepseek_v4", "deepseek_v41", "glm5_next", "glm54"}
-                for spec in specs
+                getattr(spec, "model_version", None) in {"deepseek_v4", "deepseek_v41", "glm5_next"} for spec in specs
             ):
                 return available_memory
 
