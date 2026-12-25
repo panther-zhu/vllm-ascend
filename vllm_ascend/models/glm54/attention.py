@@ -2,7 +2,6 @@
 
 import torch
 import torch.nn.functional as F
-import torch_npu
 from vllm.forward_context import get_forward_context
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -12,8 +11,6 @@ from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, Ascend
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.c8 import compact_c8_indices
-from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
-from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
 
 def _bank_state(
@@ -111,54 +108,6 @@ class Glm54SFABackend(AscendSFABackend):
 class Glm54SFAImpl(AscendSFAImpl):
     """The first pass owns the projections and the Top-K reused by later passes."""
 
-    has_kv_reuse_cache = False
-    window_prolog_weight_uk: torch.Tensor | None = None
-
-    def enable_window_reuse(self) -> None:
-        self.has_kv_reuse_cache = True
-        self.use_index_cache = True
-
-    def _supports_window_prolog(self) -> bool:
-        if (
-            not hasattr(torch_npu, "npu_mla_prolog_v3")
-            or self.enable_sparse_sfa_turboquant
-            or self.q_a_layernorm is None
-            or self.kv_a_layernorm is None
-            or getattr(self.q_proj, "_chunk_size", 0)
-        ):
-            return False
-        for layer in (self.fused_qkv_a_proj, self.q_proj):
-            method = self._get_layer_quant_method(layer)
-            if isinstance(method, AscendFp8BlockLinearMethod) and method.use_mxfp8:
-                method = method.mxfp8_method
-            if type(method) is not AscendW8A8MXFP8DynamicLinearMethod:
-                return False
-        return True
-
-    def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
-        self.window_prolog_weight_uk = None
-        first_pass = super()._resolve_preprocess_type(act_dtype)
-        if first_pass == PreprocessType.PROLOG_V3:
-            if self.has_kv_reuse_cache:
-                self.window_prolog_weight_uk = self.W_UK_T
-            return first_pass
-
-        # A dense indexer can require native projections on the first pass.
-        # Windows skip the indexer and can still use the same MXFP8 weights.
-        wrapped = isinstance(self._get_layer_quant_method(self.fused_qkv_a_proj), AscendFp8BlockLinearMethod)
-        use_fused_first = wrapped and not self._get_prolog_v3_unsupported_reasons()
-        if (use_fused_first or self.has_kv_reuse_cache) and self._supports_window_prolog():
-            self._quant_type = AscendW8A8MXFP8DynamicLinearMethod
-            self._process_weights_for_fused_prolog_v3(keep_native=True)
-            if self.has_kv_reuse_cache:
-                # The native path converts W_UK_T to NZ after this method returns.
-                self.window_prolog_weight_uk = self.W_UK_T
-            if use_fused_first:
-                return PreprocessType.PROLOG_V3
-            if self.enable_sparse_sfa_c8 and self.sfa_qsfa_kr_cache_dummy is None:
-                self.sfa_qsfa_kr_cache_dummy = self.weight_dq.new_empty(0, dtype=torch.bfloat16)
-        return first_pass
-
     def _preprocess_window(
         self, hidden_states: torch.Tensor, cache: tuple[torch.Tensor, ...], metadata: AscendSFAMetadata
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -166,20 +115,17 @@ class Glm54SFAImpl(AscendSFAImpl):
         assert metadata.cos is not None and metadata.sin is not None
         cos, sin = metadata.cos[:count], metadata.sin[:count]
         slots = metadata.slot_mapping[:count]
-        if self.window_prolog_weight_uk is not None:
+        if self.preprocess_type == PreprocessType.PROLOG_V3:
             _, q_latent, q_rope, _ = self._sfa_preprocess_prolog_v3(
-                hidden_states,
-                cache,
-                cos,
-                sin,
-                slots,
-                attn_metadata=metadata,
-                weight_uk=self.window_prolog_weight_uk,
-                use_indexer=False,
+                hidden_states, cache, cos, sin, slots, attn_metadata=metadata
             )
             return q_latent, q_rope
 
-        q_c, kv = self._project_native_qkv(hidden_states)
+        assert self.fused_qkv_a_proj is not None and self.q_a_layernorm is not None
+        q_c, kv = self.fused_qkv_a_proj(hidden_states)[0].split(
+            (self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim), dim=-1
+        )
+        q_c = self.q_a_layernorm(q_c)
         kv_outputs = self.exec_kv(kv, cos, sin, cache, slots, metadata)
         q_latent, q_rope = self._q_proj_and_k_up_proj(q_c)
         q_rope = self.rope_single(q_rope, cos, sin)
@@ -247,7 +193,7 @@ class LoopAttentionImpl:
             raise ValueError("GLM-5.4 requires the Ascend SFA loop implementation")
         self.source = source
         self.window = window
-        source.impl.enable_window_reuse()
+        source.impl.use_index_cache = True
 
     def forward(
         self,

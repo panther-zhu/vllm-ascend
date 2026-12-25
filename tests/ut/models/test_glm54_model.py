@@ -42,7 +42,7 @@ from vllm_ascend.models.glm54.loop import (
 from vllm_ascend.models.glm54.model import Glm54Model, expand_loop_moe_calls
 from vllm_ascend.ops import mla
 from vllm_ascend.ops.mla import mla_forward
-from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
 
@@ -244,69 +244,75 @@ def test_sfa_and_indexer_use_the_same_rotary_source(monkeypatch, model_rope):
 
 
 @pytest.fixture
-def loop_sfa(monkeypatch):
+def loop_sfa():
     impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
-    impl.enable_window_reuse()
     impl.enable_sparse_sfa_turboquant = impl.is_kv_consumer = False
     impl.enable_sparse_sfa_c8 = impl.has_indexer = True
-    impl.sfa_qsfa_kr_cache_dummy = None
-    impl.qk_rope_head_dim = 64
+    impl.q_lora_rank, impl.kv_lora_rank, impl.qk_rope_head_dim = 4, 2, 2
     impl.kv_a_layernorm = impl.q_a_layernorm = nn.Identity()
     impl.indexer = SimpleNamespace(wq_b=SimpleNamespace(weight_scale=torch.ones(1)))
-    impl.W_UK_T = torch.empty(1)
-    impl.weight_dq = torch.empty(1)
     impl._process_weights_for_fused_prolog_v3 = Mock()
-    monkeypatch.setattr(torch_npu, "npu_mla_prolog_v3", Mock(), raising=False)
     return impl
 
 
-def projection(kind):
-    method = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
-    if kind in ("wrapped", "block"):
-        wrapped = AscendFp8BlockLinearMethod.__new__(AscendFp8BlockLinearMethod)
-        wrapped.use_mxfp8 = kind == "wrapped"
-        wrapped.mxfp8_method = method
-        method = wrapped
-    return SimpleNamespace(quant_method=SimpleNamespace(quant_method=None if kind == "dense" else method))
+def projection(method_cls):
+    method = method_cls.__new__(method_cls)
+    return SimpleNamespace(quant_method=SimpleNamespace(quant_method=method))
 
 
-@pytest.mark.parametrize("kind", ["mxfp8", "wrapped"])
-@pytest.mark.parametrize("quantized_indexer", [True, False])
-def test_windows_reuse_prolog_without_recomputing_the_indexer(loop_sfa, kind, quantized_indexer):
+@pytest.mark.parametrize("method_cls", [AscendW8A8MXFP8DynamicLinearMethod, AscendW8A8DynamicLinearMethod])
+@pytest.mark.parametrize("has_indexer", [True, False])
+def test_window_reuses_first_pass_prolog(loop_sfa, method_cls, has_indexer):
     impl = loop_sfa
-    impl.fused_qkv_a_proj, impl.q_proj = projection(kind), projection(kind)
-    if not quantized_indexer:
-        impl.indexer.wq_b = nn.Identity()
-    path = impl._resolve_preprocess_type(torch.bfloat16)
-    assert path == (PreprocessType.PROLOG_V3 if quantized_indexer else PreprocessType.NATIVE)
-    assert impl._quant_type is AscendW8A8MXFP8DynamicLinearMethod
-    if quantized_indexer and kind == "mxfp8":
-        impl._process_weights_for_fused_prolog_v3.assert_called_once_with()
-    else:
-        impl._process_weights_for_fused_prolog_v3.assert_called_once_with(keep_native=True)
-    uk = impl.W_UK_T
-    if not quantized_indexer:
-        assert impl.sfa_qsfa_kr_cache_dummy.numel() == 0
-        impl.W_UK_T = torch.empty_like(uk)
+    impl.fused_qkv_a_proj, impl.q_proj = projection(method_cls), projection(method_cls)
+    impl.has_indexer = has_indexer
+    if not has_indexer:
+        impl.indexer = None
+    impl.preprocess_type = impl._resolve_preprocess_type(torch.bfloat16)
+    assert impl.preprocess_type == PreprocessType.PROLOG_V3
+
     hidden = torch.zeros(2, 4)
     cache = (torch.empty(1),)
-    metadata = SimpleNamespace(slot_mapping=torch.arange(3), cos=torch.ones(3, 4), sin=torch.zeros(3, 4))
-    impl._sfa_preprocess_prolog_v3 = Mock(return_value=(hidden, hidden, hidden, None))
-    query, rope = impl._preprocess_window(hidden, cache, metadata)
-    assert query is hidden and rope is hidden
+    metadata = SimpleNamespace(slot_mapping=torch.arange(3), cos=torch.ones(3, 2), sin=torch.zeros(3, 2))
+    latent, rope = torch.ones(2, 2), torch.zeros(2, 2)
+    impl._sfa_preprocess_prolog_v3 = Mock(return_value=(hidden, latent, rope, hidden if has_indexer else None))
+    query, rotary = impl._preprocess_window(hidden, cache, metadata)
+    assert query is latent and rotary is rope
+    impl._process_weights_for_fused_prolog_v3.assert_called_once_with()
     args, kwargs = impl._sfa_preprocess_prolog_v3.call_args
-    assert args[1] is cache and kwargs["attn_metadata"] is metadata
-    assert kwargs["weight_uk"] is uk and kwargs["use_indexer"] is False
+    assert args[0] is hidden and args[1] is cache and kwargs == {"attn_metadata": metadata}
     torch.testing.assert_close(args[4], metadata.slot_mapping[:2])
 
 
-@pytest.mark.parametrize(("fused", "query"), [("block", "block"), ("wrapped", "dense")])
-def test_dense_projections_keep_native_window_path(loop_sfa, fused, query):
+@pytest.mark.parametrize("fallback", ["dense_indexer", "wrapped_mxfp8", "unquantized"])
+def test_window_keeps_first_pass_native_fallback(loop_sfa, fallback):
     impl = loop_sfa
-    impl.fused_qkv_a_proj, impl.q_proj = projection(fused), projection(query)
-    assert impl._resolve_preprocess_type(torch.bfloat16) == PreprocessType.NATIVE
-    assert impl.window_prolog_weight_uk is None
+    if fallback == "dense_indexer":
+        impl.indexer.wq_b = nn.Identity()
+        impl.q_proj = projection(AscendW8A8MXFP8DynamicLinearMethod)
+    elif fallback == "wrapped_mxfp8":
+        impl.q_proj = projection(AscendFp8BlockLinearMethod)
+        wrapped = impl.q_proj.quant_method.quant_method
+        wrapped.use_mxfp8 = True
+        wrapped.mxfp8_method = projection(AscendW8A8MXFP8DynamicLinearMethod).quant_method.quant_method
+    else:
+        impl.q_proj = SimpleNamespace(quant_method=None)
+    qkv = torch.arange(16).view(2, 8)
+    impl.fused_qkv_a_proj = Mock(quant_method=impl.q_proj.quant_method, return_value=(qkv, None))
+    impl.preprocess_type = impl._resolve_preprocess_type(torch.bfloat16)
+    assert impl.preprocess_type == PreprocessType.NATIVE
+
+    metadata = SimpleNamespace(slot_mapping=torch.arange(2), cos=torch.ones(2, 2), sin=torch.zeros(2, 2))
+    cache = (torch.empty(1),)
+    impl.exec_kv = Mock(return_value=(qkv, qkv))
+    impl._store_packed_kv_cache = Mock()
+    impl._q_proj_and_k_up_proj = Mock(return_value=(qkv, qkv))
+    impl.rope_single = Mock(return_value=qkv)
+    impl._preprocess_window(torch.zeros(2, 4), cache, metadata)
     impl._process_weights_for_fused_prolog_v3.assert_not_called()
+    torch.testing.assert_close(impl._q_proj_and_k_up_proj.call_args.args[0], qkv[:, :4])
+    torch.testing.assert_close(impl.exec_kv.call_args.args[0], qkv[:, 4:])
+    assert impl._store_packed_kv_cache.call_args.args[3] is cache
 
 
 def attention_update(lse, outputs, mode):
@@ -550,7 +556,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     assert window.impl.source is model.layers[2].self_attn.mla_attn.mla_attn
     assert implementations[2].topk_indices_buffer is implementations[3].topk_indices_buffer
     assert model.layers[5].self_attn.mla_attn.impl.source.impl is implementations[3]
-    assert implementations[2].use_index_cache and implementations[2].has_kv_reuse_cache
+    assert implementations[2].use_index_cache
     if cycles == 3:
         third = model.layers[6].self_attn.mla_attn
         assert third.impl.source is window.impl.source
