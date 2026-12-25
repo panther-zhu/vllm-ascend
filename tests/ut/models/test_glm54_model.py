@@ -15,7 +15,10 @@ from vllm.forward_context import override_forward_context
 from vllm.model_executor import offloader
 from vllm.model_executor.models import deepseek_v2
 
-from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.attention import sfa_v1
+from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
+from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
+from vllm_ascend.attention.utils import PreprocessType
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -23,12 +26,15 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm54 import attention as glm54_attention
 from vllm_ascend.models.glm54 import config as glm54_config
 from vllm_ascend.models.glm54 import model as glm54_model
+from vllm_ascend.models.glm54.attention import Glm54SFAImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import Glm54Layout
-from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, LoopKVCache
+from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, LoopKVCache, interleaved_rope, use_model_rope
 from vllm_ascend.models.glm54.model import Glm54Model, expand_loop_moe_calls
 from vllm_ascend.ops.mla import mla_forward
+from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
 
 @pytest.fixture(autouse=True)
@@ -151,7 +157,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
         def __init__(self):
             super().__init__()
             self.weight = nn.Parameter(torch.ones(4))
-            self.impl = SimpleNamespace()
+            self.impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
             self.kv_lora_rank = 512
             self.qk_rope_head_dim = 64
             self.layer_name = "model.layers.2.attn"
@@ -178,6 +184,86 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
     assert spec.source_layer_index == 2
 
 
+@pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_loop_mtp", "glm_moe_dsa", "deepseek_v32"])
+def test_only_loop_sfa_selects_the_window_implementation(monkeypatch, model_type):
+    value = config()
+    value.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
+    value.attention_config = SimpleNamespace(hisparse_config=None)
+    monkeypatch.setattr(sfa_v1, "get_current_vllm_config", lambda: value)
+    monkeypatch.setattr(sfa_v1, "enable_sfa_dcp", lambda config: False)
+    monkeypatch.setattr(
+        sfa_v1, "get_ascend_config", lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    )
+    expected = Glm54SFAImpl if model_type.startswith("glm_loop_") else sfa_v1.AscendSFAImpl
+    assert sfa_v1.AscendSFABackend.get_impl_cls() is expected
+
+
+@pytest.fixture
+def loop_sfa(monkeypatch):
+    impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+    impl.enable_window_reuse()
+    impl.enable_sparse_sfa_turboquant = impl.is_kv_consumer = False
+    impl.enable_sparse_sfa_c8 = impl.has_indexer = True
+    impl.sfa_qsfa_kr_cache_dummy = None
+    impl.qk_rope_head_dim = 64
+    impl.kv_a_layernorm = impl.q_a_layernorm = nn.Identity()
+    impl.indexer = SimpleNamespace(wq_b=SimpleNamespace(weight_scale=torch.ones(1)))
+    impl.W_UK_T = torch.empty(1)
+    impl.weight_dq = torch.empty(1)
+    impl._process_weights_for_fused_prolog_v3 = Mock()
+    monkeypatch.setattr(torch_npu, "npu_mla_prolog_v3", Mock(), raising=False)
+    return impl
+
+
+def projection(kind):
+    method = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+    if kind in ("wrapped", "block"):
+        wrapped = AscendFp8BlockLinearMethod.__new__(AscendFp8BlockLinearMethod)
+        wrapped.use_mxfp8 = kind == "wrapped"
+        wrapped.mxfp8_method = method
+        method = wrapped
+    return SimpleNamespace(quant_method=SimpleNamespace(quant_method=None if kind == "dense" else method))
+
+
+@pytest.mark.parametrize("kind", ["mxfp8", "wrapped"])
+@pytest.mark.parametrize("quantized_indexer", [True, False])
+def test_windows_reuse_prolog_without_recomputing_the_indexer(loop_sfa, kind, quantized_indexer):
+    impl = loop_sfa
+    impl.fused_qkv_a_proj, impl.q_proj = projection(kind), projection(kind)
+    if not quantized_indexer:
+        impl.indexer.wq_b = nn.Identity()
+    path = impl._resolve_preprocess_type(torch.bfloat16)
+    assert path == (PreprocessType.PROLOG_V3 if quantized_indexer else PreprocessType.NATIVE)
+    assert impl._quant_type is AscendW8A8MXFP8DynamicLinearMethod
+    if quantized_indexer and kind == "mxfp8":
+        impl._process_weights_for_fused_prolog_v3.assert_called_once_with()
+    else:
+        impl._process_weights_for_fused_prolog_v3.assert_called_once_with(keep_native=True)
+    uk = impl.W_UK_T
+    if not quantized_indexer:
+        assert impl.sfa_qsfa_kr_cache_dummy.numel() == 0
+        impl.W_UK_T = torch.empty_like(uk)
+    hidden = torch.zeros(2, 4)
+    cache = (torch.empty(1),)
+    metadata = SimpleNamespace(slot_mapping=torch.arange(3), cos=torch.ones(3, 4), sin=torch.zeros(3, 4))
+    impl._sfa_preprocess_prolog_v3 = Mock(return_value=(hidden, hidden, hidden, None))
+    query, rope = impl._preprocess_window(hidden, cache, metadata)
+    assert query is hidden and rope is hidden
+    args, kwargs = impl._sfa_preprocess_prolog_v3.call_args
+    assert args[1] is cache and kwargs["attn_metadata"] is metadata
+    assert kwargs["weight_uk"] is uk and kwargs["use_indexer"] is False
+    torch.testing.assert_close(args[4], metadata.slot_mapping[:2])
+
+
+@pytest.mark.parametrize(("fused", "query"), [("block", "block"), ("wrapped", "dense")])
+def test_dense_projections_keep_native_window_path(loop_sfa, fused, query):
+    impl = loop_sfa
+    impl.fused_qkv_a_proj, impl.q_proj = projection(fused), projection(query)
+    assert impl._resolve_preprocess_type(torch.bfloat16) == PreprocessType.NATIVE
+    assert impl.window_prolog_weight_uk is None
+    impl._process_weights_for_fused_prolog_v3.assert_not_called()
+
+
 def attention_update(lse, outputs, mode):
     values = torch.stack(outputs)
     assert torch.isfinite(values).all()
@@ -188,7 +274,7 @@ def attention_update(lse, outputs, mode):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
 def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monkeypatch, dtype):
     packed = dtype != torch.bfloat16
-    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
     impl.qk_rope_head_dim, impl.scale = 2, 1.0
     impl.enable_sparse_sfa_c8, impl.enable_sparse_sfa_turboquant = packed, False
     impl.is_kimi_k31 = False
@@ -196,7 +282,7 @@ def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monke
     saved = torch.tensor([[2, -1, 2, 5], [1, -1, -1, -1], [-1, -1, -1, -1]], dtype=torch.int32)
     impl.topk_indices_buffer = saved.clone()
     q = torch.ones(3, 1, 2)
-    impl.preprocess_kv_reuse = Mock(return_value=(q, q))
+    impl._preprocess_window = Mock(return_value=(q, q))
     impl._v_up_proj = lambda latent: latent.flatten(1)
     impl.o_proj = lambda hidden: (hidden, None)
 
@@ -253,10 +339,10 @@ def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monke
         result = layer(local.positions, hidden)
         ctx.attn_metadata = None
         torch.testing.assert_close(layer(local.positions, hidden), torch.zeros_like(hidden))
-    impl.preprocess_kv_reuse.assert_called_once()
-    write = impl.preprocess_kv_reuse.call_args.kwargs
-    assert write["target_cache"] is window and write["attn_metadata"] is local
-    torch.testing.assert_close(write["slot_mapping"], local.slot_mapping)
+    impl._preprocess_window.assert_called_once()
+    live, written_cache, written_metadata = impl._preprocess_window.call_args.args
+    torch.testing.assert_close(live, hidden[:3])
+    assert written_cache is window and written_metadata is local
     torch.testing.assert_close(impl.topk_indices_buffer, saved)
     torch.testing.assert_close(result, torch.tensor([[5.0, 5.0], [7.0, 7.0], [0.0, 0.0], [0.0, 0.0]]))
 
@@ -274,26 +360,43 @@ def test_loop_merge_masks_unwritten_rows_using_live_query_lengths(monkeypatch):
     torch.testing.assert_close(glm54_attention._merge_banks(bank, bank, query_ends), torch.zeros_like(output))
 
 
-def test_existing_sfa_routes_reuse_with_model_rope_without_overwriting_metadata():
-    impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl._parallel_o_proj = None
-    cos, sin = torch.arange(4), torch.arange(4) + 10
-    impl.position_rope = (cos, sin)
-    metadata = SimpleNamespace(num_input_tokens=2, cos=None, sin=None)
-    hidden = torch.ones(2, 3)
-    cache = (torch.empty(4),)
-    output = torch.empty_like(hidden)
+def make_metadata(count):
+    common = dict(
+        num_actual_tokens=count,
+        slot_mapping=torch.arange(count),
+        seq_lens=torch.tensor([count]),
+        cum_query_lens=torch.tensor([count]),
+        block_table=torch.tensor([[0]]),
+        cos=None,
+        sin=None,
+    )
+    return AscendSFAMetadata(**common, num_input_tokens=count, seq_lens_cpu=None), AscendSFAIndexerMetadata(**common)
 
-    def attend(layer_name, actual_hidden, actual_cache, actual_metadata, result):
-        assert actual_hidden is hidden and actual_cache is cache
-        torch.testing.assert_close(actual_metadata.cos, cos[:2])
-        torch.testing.assert_close(actual_metadata.sin, sin[:2])
-        return result.copy_(actual_hidden)
 
-    impl._forward_impl = attend
-    assert impl.forward("layer", hidden, cache, metadata, output) is output
-    torch.testing.assert_close(output, hidden)
-    assert metadata.cos is None and metadata.sin is None
+def test_model_rope_shares_group_metadata_without_overwriting_runner_buffers():
+    main, indexer = make_metadata(2)
+    window, _ = make_metadata(3)
+    unrelated = object()
+    original = {"first": main, "second": main, "window": window, "indexer": indexer, "other": unrelated}
+    ctx = SimpleNamespace(attn_metadata=original, moe_layer_index=0)
+    axes = torch.tensor([0, 1, 2])
+    freq = torch.tensor([1.0, 0.1, 0.01])
+    with override_forward_context(ctx):
+        for offset in (0, 5):
+            positions = torch.arange(12).reshape(3, 4) + offset
+            cos, sin = interleaved_rope(positions, freq, axes, torch.bfloat16)
+            with use_model_rope(positions, freq, axes, torch.bfloat16):
+                step = ctx.attn_metadata
+                assert step["first"] is step["second"] and step["first"] is not main
+                assert step["other"] is unrelated
+                for name, count in (("first", 2), ("window", 3), ("indexer", 2)):
+                    assert step[name].slot_mapping is original[name].slot_mapping
+                    torch.testing.assert_close(step[name].cos, cos[:count])
+                    torch.testing.assert_close(step[name].sin, sin[:count])
+                    assert original[name].cos is original[name].sin is None
+                ctx.moe_layer_index += 1
+            assert ctx.attn_metadata is original
+    assert ctx.moe_layer_index == 2
 
 
 def test_single_token_sequence_parallel_restores_live_row_between_layers(monkeypatch):
@@ -357,7 +460,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
             attention = nn.Module()
             attention.kv_lora_rank, attention.qk_rope_head_dim = 512, 64
             attention.layer_name = f"{prefix}.self_attn.attn"
-            attention.impl = AscendSFAImpl.__new__(AscendSFAImpl)
+            attention.impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
             attention.impl.topk_indices_buffer = topk_indices_buffer
             attention.impl.index_group_builder = index_group_builder
             wrapper.mla_attn = attention
@@ -379,7 +482,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     assert model.layers[5].mlp is model.layers[3].mlp
     assert model.layers[4].input_layernorm is model.layers[2].input_layernorm
     assert len(list(model.layers.parameters())) == 6
-    implementations = model.attention_impls
+    implementations = [layer.self_attn.mla_attn.impl for layer in model.layers if isinstance(layer, PhysicalLayer)]
     assert len(implementations) == 6
     window = model.layers[4].self_attn.mla_attn
     assert window.impl.source is model.layers[2].self_attn.mla_attn.mla_attn
@@ -404,7 +507,9 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
     nn.Module.__init__(model)
     model.loop_layout = Glm54Layout(2, 2, 2, 6)
     model.end_layer = 8
-    model.attention_impls = [SimpleNamespace(position_rope=None) for _ in range(8)]
+    metadata, _ = make_metadata(3)
+    original = {"layer": metadata}
+    ctx = SimpleNamespace(attn_metadata=original)
     model.rope_axes = torch.tensor([0, 1])
     model.rope_frequency = torch.tensor([1.0, 0.01])
     calls = []
@@ -417,7 +522,7 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
             self.use_sequence_parallel_moe = False
 
         def forward(self, positions, hidden, residual, scaling):
-            assert model.attention_impls[self.slot].position_rope is not None
+            assert ctx.attn_metadata["layer"].cos is not None
             calls.append((self.index, id(self)))
             if fail_second_pass and self.slot == 5:
                 raise RuntimeError("interrupted loop")
@@ -436,20 +541,23 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
             gate.proj.bias.zero_()
     model.norm = Norm()
     inputs = torch.randn(3, 4)
-    if fail_second_pass:
-        with pytest.raises(RuntimeError, match="interrupted loop"):
-            model.forward(None, torch.arange(3), inputs_embeds=inputs)
-    else:
-        output = model.forward(None, torch.arange(3), inputs_embeds=inputs)
-        assert [index for index, _ in calls] == [0, 1, 2, 3, 2, 3, 4, 5]
-        assert calls[2] != calls[4] and calls[3] != calls[5]
-        torch.testing.assert_close(output, inputs + 21)
-    assert all(impl.position_rope is None for impl in model.attention_impls)
+    with override_forward_context(ctx):
+        if fail_second_pass:
+            with pytest.raises(RuntimeError, match="interrupted loop"):
+                model.forward(None, torch.arange(3), inputs_embeds=inputs)
+        else:
+            output = model.forward(None, torch.arange(3), inputs_embeds=inputs)
+            assert [index for index, _ in calls] == [0, 1, 2, 3, 2, 3, 4, 5]
+            assert calls[2] != calls[4] and calls[3] != calls[5]
+            torch.testing.assert_close(output, inputs + 21)
+    assert ctx.attn_metadata is original
+    assert metadata.cos is metadata.sin is None
 
 
 def test_cycle_input_is_preserved_when_decoder_updates_its_input_in_place():
     model = Glm54Model.__new__(Glm54Model)
     nn.Module.__init__(model)
+    model.rope_frequency = model.rope_axes = None
     model.loop_layout = Glm54Layout(0, 1, 2, 1)
     model.end_layer = 2
 

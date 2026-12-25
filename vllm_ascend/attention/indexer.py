@@ -52,15 +52,13 @@ from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     RuntimeComponentShape,
     has_requests_to_run_as_prefill,
-    is_glm_loop_sfa,
-    sfa_uses_model_rope,
     split_decodes_and_prefills,
 )
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.models.glm54.layout import indexer_checkpoint_prefix
+from vllm_ascend.models.glm54.layout import glm54_checkpoint_prefix, is_glm_loop_sfa, uses_glm54_mrope
 from vllm_ascend.ops.rotary_embedding import apply_indexer_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
@@ -412,7 +410,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_config = get_current_vllm_config()
         model_config = vllm_config.model_config
         text_config = getattr(model_config, "hf_text_config", None)
-        quantization_prefix = indexer_checkpoint_prefix(self.k_cache.prefix, text_config)
+        quantization_prefix = glm54_checkpoint_prefix(self.k_cache.prefix, text_config, indexer=True)
 
         self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(quantization_prefix)
         if self.enable_sparse_li_c8:
@@ -1389,7 +1387,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         # Match the logical block size selected for BlockTable.
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
         text_config = vllm_config.model_config.hf_text_config
-        self.use_rope = getattr(text_config, "index_rope_dim", None) != 0 and not sfa_uses_model_rope(text_config)
+        self.use_rope = getattr(text_config, "index_rope_dim", None) != 0 and not uses_glm54_mrope(text_config)
         scheduler_config = vllm_config.scheduler_config
         self.decode_threshold = 1
         self.speculative_config = vllm_config.speculative_config

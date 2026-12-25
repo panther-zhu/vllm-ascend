@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import contextmanager
+from copy import copy
+
 import torch
 from torch import nn
 from vllm.config import VllmConfig
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
+from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
+from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.models.glm54.attention import LoopAttentionImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
@@ -59,6 +65,43 @@ def register_mrope(module, config, device):
         frequency = rope["rope_theta"] ** (-torch.arange(0, dim, 2, device=device).float() / dim)
     module.register_buffer("rope_axes", axes, persistent=False)
     module.register_buffer("rope_frequency", frequency, persistent=False)
+
+
+@contextmanager
+def use_model_rope(positions, frequency, axes, dtype):
+    if frequency is None or not is_forward_context_available():
+        yield
+        return
+
+    context = get_forward_context()
+    original = context.attn_metadata
+    if not original:
+        yield
+        return
+
+    cos, sin = interleaved_rope(positions, frequency, axes, dtype)
+    # Layers in one cache group share metadata, including cached slot conversions.
+    # Preserve that sharing without modifying the runner's graph buffers.
+    by_group = {}
+    step = original.copy()
+    for name, metadata in original.items():
+        if not isinstance(metadata, (AscendSFAMetadata, AscendSFAIndexerMetadata)):
+            continue
+        key = id(metadata)
+        if key not in by_group:
+            count = (
+                metadata.num_input_tokens if isinstance(metadata, AscendSFAMetadata) else metadata.slot_mapping.shape[0]
+            )
+            current = copy(metadata)
+            current.cos, current.sin = cos[:count], sin[:count]
+            by_group[key] = current
+        step[name] = by_group[key]
+
+    context.attn_metadata = step
+    try:
+        yield
+    finally:
+        context.attn_metadata = original
 
 
 class LoopKVCache(nn.Module, AttentionLayerBase):

@@ -2,13 +2,16 @@
 
 import torch
 import torch.nn.functional as F
+import torch_npu
 from vllm.forward_context import get_forward_context
 
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
-from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
-from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, merge_prefill_chunks
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata
+from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.c8 import compact_c8_indices
+from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
 
 def _bank_state(
@@ -48,39 +51,117 @@ def _sfa_indices(indices: torch.Tensor) -> torch.Tensor:
     return indices.unsqueeze(1)
 
 
-class LoopAttentionImpl:
-    """Read the physical layer's history and write only this cycle's window."""
+class Glm54SFAImpl(AscendSFAImpl):
+    """The first pass owns the projections and the Top-K reused by later passes."""
 
-    def __init__(self, source: AscendMLAAttention, window: int):
-        self.source = source
-        self.window = window
-        source.impl.has_kv_reuse_cache = True
-        source.impl.use_index_cache = True
+    has_kv_reuse_cache = False
+    window_prolog_weight_uk: torch.Tensor | None = None
 
-    def _attend(
+    def enable_window_reuse(self) -> None:
+        self.has_kv_reuse_cache = True
+        self.use_index_cache = True
+
+    def _supports_window_prolog(self) -> bool:
+        if (
+            not hasattr(torch_npu, "npu_mla_prolog_v3")
+            or self.enable_sparse_sfa_turboquant
+            or self.q_a_layernorm is None
+            or self.kv_a_layernorm is None
+            or getattr(self.q_proj, "_chunk_size", 0)
+        ):
+            return False
+        for layer in (self.fused_qkv_a_proj, self.q_proj):
+            method = self._get_layer_quant_method(layer)
+            if isinstance(method, AscendFp8BlockLinearMethod) and method.use_mxfp8:
+                method = method.mxfp8_method
+            if type(method) is not AscendW8A8MXFP8DynamicLinearMethod:
+                return False
+        return True
+
+    def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
+        self.window_prolog_weight_uk = None
+        first_pass = super()._resolve_preprocess_type(act_dtype)
+        if first_pass == PreprocessType.PROLOG_V3:
+            if self.has_kv_reuse_cache:
+                self.window_prolog_weight_uk = self.W_UK_T
+            return first_pass
+
+        # A dense indexer can require native projections on the first pass.
+        # Windows skip the indexer and can still use the same MXFP8 weights.
+        wrapped = isinstance(self._get_layer_quant_method(self.fused_qkv_a_proj), AscendFp8BlockLinearMethod)
+        use_fused_first = wrapped and not self._get_prolog_v3_unsupported_reasons()
+        if (use_fused_first or self.has_kv_reuse_cache) and self._supports_window_prolog():
+            self._quant_type = AscendW8A8MXFP8DynamicLinearMethod
+            self._process_weights_for_fused_prolog_v3(keep_native=True)
+            if self.has_kv_reuse_cache:
+                # The native path converts W_UK_T to NZ after this method returns.
+                self.window_prolog_weight_uk = self.W_UK_T
+            if use_fused_first:
+                return PreprocessType.PROLOG_V3
+            if self.enable_sparse_sfa_c8 and self.sfa_qsfa_kr_cache_dummy is None:
+                self.sfa_qsfa_kr_cache_dummy = self.weight_dq.new_empty(0, dtype=torch.bfloat16)
+        return first_pass
+
+    def _preprocess_window(
+        self, hidden_states: torch.Tensor, cache: tuple[torch.Tensor, ...], metadata: AscendSFAMetadata
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        count = hidden_states.shape[0]
+        assert metadata.cos is not None and metadata.sin is not None
+        cos, sin = metadata.cos[:count], metadata.sin[:count]
+        slots = metadata.slot_mapping[:count]
+        if self.window_prolog_weight_uk is not None:
+            _, q_latent, q_rope, _ = self._sfa_preprocess_prolog_v3(
+                hidden_states,
+                cache,
+                cos,
+                sin,
+                slots,
+                attn_metadata=metadata,
+                weight_uk=self.window_prolog_weight_uk,
+                use_indexer=False,
+            )
+            return q_latent, q_rope
+
+        q_c, kv = self._project_native_qkv(hidden_states)
+        kv_outputs = self.exec_kv(kv, cos, sin, cache, slots, metadata)
+        q_latent, q_rope = self._q_proj_and_k_up_proj(q_c)
+        q_rope = self.rope_single(q_rope, cos, sin)
+        if self.uses_packed_sfa_main_cache:
+            if callable(kv_outputs):
+                kv_outputs = kv_outputs()
+            k_rope, k_latent = kv_outputs[:2]
+            scale = kv_outputs[2] if len(kv_outputs) == 3 else None
+            self._store_packed_kv_cache(k_rope, k_latent, scale, cache, slots, metadata)
+        return q_latent, q_rope
+
+    def forward_window(
         self,
-        q_latent: torch.Tensor,
-        q_rope: torch.Tensor,
+        hidden_states: torch.Tensor,
         window_cache: tuple[torch.Tensor, ...],
         window_metadata: AscendSFAMetadata,
+        output: torch.Tensor,
+        *,
+        main_cache: tuple[torch.Tensor, ...],
         main_metadata: AscendSFAMetadata,
+        window_size: int,
     ) -> torch.Tensor:
-        impl = self.source.impl
-        num_tokens = q_latent.shape[0]
+        count = window_metadata.num_actual_tokens
+        q_latent, q_rope = self._preprocess_window(hidden_states[:count], window_cache, window_metadata)
+        self._prefetch_o_proj_in_preprocess()
         assert window_metadata.positions is not None
-        positions = window_metadata.positions[:num_tokens].to(torch.int32)
-        selected = impl._get_indexcache_topk_indices(num_tokens).squeeze(1)
+        positions = window_metadata.positions[:count].to(torch.int32)
+        selected = self._get_indexcache_topk_indices(count).squeeze(1)
         selected = selected.masked_fill((selected < 0) | (selected > positions[:, None]), -1)
         # SFA stops at the first -1. Only saved Top-K can contain holes.
         selected = compact_c8_indices(selected.to(torch.int32))
-        start = (positions + 1 - self.window).clamp_min(0)
-        local = start[:, None] + torch.arange(self.window, device=positions.device, dtype=torch.int32)
+        start = (positions + 1 - window_size).clamp_min(0)
+        local = start[:, None] + torch.arange(window_size, device=positions.device, dtype=torch.int32)
         local = local.masked_fill(local > positions[:, None], -1)
-        packed_query = torch.cat((q_latent, q_rope), dim=-1) if impl.uses_packed_sfa_main_cache else None
+        packed_query = torch.cat((q_latent, q_rope), dim=-1) if self.uses_packed_sfa_main_cache else None
 
         def attend_bank(cache, indices, metadata):
             return DeviceOperator.execute_sparse_flash_attention_process(
-                impl,
+                self,
                 q_latent,
                 q_rope,
                 cache,
@@ -93,9 +174,23 @@ class LoopAttentionImpl:
                 packed_query=packed_query,
             )
 
-        first = attend_bank(self.source.kv_cache, _sfa_indices(selected), main_metadata)
+        first = attend_bank(main_cache, _sfa_indices(selected), main_metadata)
         window = attend_bank(window_cache, _sfa_indices(local), window_metadata)
-        return _merge_banks(first, window, window_metadata.cum_query_lens)
+        latent = _merge_banks(first, window, window_metadata.cum_query_lens)
+        self._finalize_o_proj(self._v_up_proj(latent), output[:count])
+        output[count:].zero_()
+        return output
+
+
+class LoopAttentionImpl:
+    """Bind the physical attention layer to an independent window cache."""
+
+    def __init__(self, source: AscendMLAAttention, window: int):
+        if not isinstance(source.impl, Glm54SFAImpl):
+            raise ValueError("GLM-5.4 requires the Ascend SFA loop implementation")
+        self.source = source
+        self.window = window
+        source.impl.enable_window_reuse()
 
     def forward(
         self,
@@ -109,21 +204,12 @@ class LoopAttentionImpl:
             return output.zero_()
         metadata = get_forward_context().attn_metadata
         assert isinstance(metadata, dict)
-        main_metadata = metadata[self.source.layer_name]
-        impl = self.source.impl
-        count = attn_metadata.num_actual_tokens
-        cos, sin = impl.position_rope if impl.position_rope is not None else (attn_metadata.cos, attn_metadata.sin)
-        assert cos is not None and sin is not None
-        q_latent, q_rope = impl.preprocess_kv_reuse(
-            hidden_states[:count],
-            cos[:count],
-            sin[:count],
-            target_cache=kv_cache,
-            slot_mapping=attn_metadata.slot_mapping[:count],
-            attn_metadata=attn_metadata,
+        return self.source.impl.forward_window(
+            hidden_states,
+            kv_cache,
+            attn_metadata,
+            output,
+            main_cache=self.source.kv_cache,
+            main_metadata=metadata[self.source.layer_name],
+            window_size=self.window,
         )
-        impl._prefetch_o_proj_in_preprocess()
-        latent = self._attend(q_latent, q_rope, kv_cache, attn_metadata, main_metadata)
-        impl._finalize_o_proj(impl._v_up_proj(latent), output[:count])
-        output[count:].zero_()
-        return output

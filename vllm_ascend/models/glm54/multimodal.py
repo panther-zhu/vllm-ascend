@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 
+import torch
 from torch import nn
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.glm4_1v import (
@@ -20,6 +21,30 @@ from vllm_ascend.models.glm5next.multimodal import (
     Glm5NextVisionTransformer,
 )
 from vllm_ascend.models.glm54.model import check_cycle_gate_weights
+
+
+class Glm54VisionTransformer(Glm5NextVisionTransformer):
+    _ROPE_MAX_POSITION = 32768
+
+    def __init__(self, text_config, vision_config, **kwargs):
+        super().__init__(
+            text_config,
+            vision_config,
+            apply_swiglu_limit=False,
+            attention_bias=getattr(vision_config, "attention_bias", True),
+            **kwargs,
+        )
+
+    def _rotary_cos_sin(self, max_grid_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        cos, sin = super()._rotary_cos_sin(max_grid_size)
+        if cos.shape[0] >= max_grid_size:
+            return cos, sin
+
+        # Encoder graph capture can pack the entire budget into one long strip.
+        inv_freq = self.rotary_pos_emb._compute_inv_freq(self.rotary_pos_emb.base)
+        positions = torch.arange(max_grid_size, device=inv_freq.device, dtype=torch.float)
+        phase = torch.outer(positions, inv_freq)
+        return phase.cos().to(cos), phase.sin().to(sin)
 
 
 class Glm54ProcessingInfo(Glm5NextProcessingInfo):
@@ -147,7 +172,7 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
         self.use_data_parallel = self.multimodal_config.mm_encoder_tp_mode == "data"
         self.is_multimodal_pruning_enabled = self.multimodal_config.is_multimodal_pruning_enabled()
         with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.visual = Glm5NextVisionTransformer(
+            self.visual = Glm54VisionTransformer(
                 self.config.text_config,
                 self.config.vision_config,
                 norm_eps=self.config.vision_config.rms_norm_eps,
@@ -155,7 +180,6 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
                 quant_config=None,
                 prefix=maybe_prefix(prefix, "visual"),
                 input_norm=build_mm_input_norm(self.model_config),
-                apply_swiglu_limit=False,
             )
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(

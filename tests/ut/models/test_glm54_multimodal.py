@@ -173,11 +173,10 @@ def test_vision_rot_pos_emb_supports_large_capture_strips_without_oob(monkeypatc
         rms_norm_eps=1e-5,
         attention_bias=True,
     )
-    tower = glm5next_mm.Glm5NextVisionTransformer(
+    tower = glm54_mm.Glm54VisionTransformer(
         SimpleNamespace(),
         vision_cfg,
         norm_eps=1e-5,
-        apply_swiglu_limit=False,
     )
     assert tower.rotary_pos_emb.max_position_embeddings >= 32768
 
@@ -207,7 +206,7 @@ def test_vision_transformer_plumbs_attention_bias(monkeypatch, cpu_vllm_config):
     class _DummyBlock(nn.Module):
         def __init__(self, **kwargs):
             super().__init__()
-            recorded_bias.append(kwargs["attention_bias"])
+            recorded_bias.append((kwargs["attention_bias"], kwargs["swiglu_limit"]))
 
     monkeypatch.setattr(glm5next_mm, "is_vit_use_data_parallel", lambda: False)
     monkeypatch.setattr(glm5next_mm, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -234,8 +233,14 @@ def test_vision_transformer_plumbs_attention_bias(monkeypatch, cpu_vllm_config):
             rms_norm_eps=1e-5,
             attention_bias=bias,
         )
-        glm5next_mm.Glm5NextVisionTransformer(SimpleNamespace(), vision_cfg, apply_swiglu_limit=False)
-        assert recorded_bias == [bias, bias]
+        glm54_mm.Glm54VisionTransformer(SimpleNamespace(), vision_cfg)
+        assert recorded_bias == [(bias, None)] * 2
+
+    recorded_bias.clear()
+    vision_cfg.swiglu_limit = 7.0
+    tower = glm5next_mm.Glm5NextVisionTransformer(SimpleNamespace(), vision_cfg)
+    assert recorded_bias == [(True, 7.0)] * 2
+    assert tower.rotary_pos_emb.max_position_embeddings == 8192
 
 
 def test_glm54_wrapper_protocols_weight_mapping_and_device_norm(monkeypatch, tmp_path, cpu_vllm_config):
@@ -296,7 +301,7 @@ def test_glm54_wrapper_protocols_weight_mapping_and_device_norm(monkeypatch, tmp
 
     monkeypatch.setattr(Glm54ForConditionalGeneration, "_mark_tower_model", lambda *args: nullcontext())
     monkeypatch.setattr(Glm54ForConditionalGeneration, "_mark_language_model", lambda *args: nullcontext())
-    monkeypatch.setattr(glm54_mm, "Glm5NextVisionTransformer", fake_tower)
+    monkeypatch.setattr(glm54_mm, "Glm54VisionTransformer", fake_tower)
     monkeypatch.setattr(glm54_mm, "init_vllm_registered_model", lambda **kwargs: language)
 
     config = Glm54Config(
@@ -319,7 +324,6 @@ def test_glm54_wrapper_protocols_weight_mapping_and_device_norm(monkeypatch, tmp
         )
         model = Glm54ForConditionalGeneration(vllm_config=vllm_cfg)
         assert captured["kwargs"]["quant_config"] is None
-        assert captured["kwargs"]["apply_swiglu_limit"] is False
         assert isinstance(model.visual.input_norm, FusedMMInputNorm if enabled else IdentityInputNorm)
 
         cg_cfg = model.get_encoder_cudagraph_config()

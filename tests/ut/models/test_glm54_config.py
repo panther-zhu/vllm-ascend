@@ -17,6 +17,8 @@ from vllm_ascend.models.glm54.config import (
 )
 from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.model import Glm54ForCausalLM
+from vllm_ascend.quantization.configs import modelslim_config
+from vllm_ascend.quantization.configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 
 
 @pytest.fixture
@@ -68,7 +70,7 @@ def checkpoint_multimodal_model(monkeypatch, checkpoint_language_model):
     monkeypatch.setattr(cls, "_mark_language_model", lambda *args: nullcontext())
     monkeypatch.setattr(cls, "set_moe_parameters", lambda self: None)
     tower = Mock(return_value=nn.Linear(4, 1, bias=False))
-    monkeypatch.setattr(multimodal, "Glm5NextVisionTransformer", tower)
+    monkeypatch.setattr(multimodal, "Glm54VisionTransformer", tower)
     monkeypatch.setattr(multimodal, "build_mm_input_norm", lambda _: nn.Identity())
     monkeypatch.setattr(multimodal, "init_vllm_registered_model", lambda **kwargs: checkpoint_language_model)
     value = SimpleNamespace(
@@ -83,10 +85,9 @@ def checkpoint_multimodal_model(monkeypatch, checkpoint_language_model):
     return cls(vllm_config=value), tower, config
 
 
-def test_multimodal_wrapper_keeps_vision_dimensions_and_disables_clamping(checkpoint_multimodal_model):
+def test_multimodal_wrapper_keeps_vision_dimensions_and_norm_epsilon(checkpoint_multimodal_model):
     _, tower, config = checkpoint_multimodal_model
     assert tower.call_args.args == (config.text_config, config.vision_config)
-    assert tower.call_args.kwargs["apply_swiglu_limit"] is False
     assert tower.call_args.kwargs["norm_eps"] == 1e-5
     assert config.vision_config.depth == 24
 
@@ -138,6 +139,54 @@ def test_multimodal_loader_checks_cycle_gates_after_interleaved_weight_groups(ch
         assert gate.proj.bias[0] == cycle + 0.25
     with pytest.raises(ValueError, match=r"missing cycle gate tensors.*damp_gates\.1\.proj\.bias"):
         model.load_weights(iter(weights[:-1]))
+
+
+@pytest.mark.parametrize("multimodal", [True, False])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_mxfp8_exclusions_are_normalized_before_modelopt(multimodal, explicit):
+    quant = {
+        "quant_method": "mxfp8",
+        "weight_block_size": [1, 32],
+        "modules_to_not_convert": ["model.language_model.layers.2.self_attn.o_proj"],
+    }
+    if explicit:
+        quant["ignored_layers"] = ["lm_head"]
+    text = SimpleNamespace(
+        model_type="glm_loop_text",
+        num_hidden_layers=3,
+        loop_prelude_layers=1,
+        loop_layers=1,
+        loop_cycles=2,
+        loop_coda_layers=1,
+        loop_swa_window=128,
+    )
+    outer = SimpleNamespace(text_config=text) if multimodal else text
+    outer.quantization_config = quant
+    config = SimpleNamespace(hf_config=outer, hf_text_config=text, get_model_arch_config=Mock())
+    Glm54ModelConfig.verify_and_update_model_config(config)
+    Glm54ModelConfig.verify_and_update_model_config(config)
+    parser = AscendModelOptMxFp8Config.from_config(outer.quantization_config)
+    prefix = "language_model.model." if multimodal else "model."
+    expected = ["lm_head"] if explicit else [prefix + "layers.3.self_attn.o_proj", "lm_head", "*.head"]
+    assert parser.exclude_modules == expected
+    assert quant["modules_to_not_convert"] == ["model.language_model.layers.2.self_attn.o_proj"]
+
+
+def test_modelslim_resolves_coda_on_physical_checkpoint(monkeypatch):
+    text = SimpleNamespace(
+        model_type="glm_loop_text",
+        loop_physical_num_hidden_layers=78,
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+    )
+    config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text))
+    monkeypatch.setattr(modelslim_config, "get_current_vllm_config_or_none", lambda: config)
+    physical = "model.language_model.layers.54.self_attn.kv_b_proj"
+    runtime = "model.layers.82.self_attn.kv_b_proj"
+    quant = modelslim_config.AscendModelSlimConfig({physical + ".weight": "FLOAT"})
+    assert quant.quant_prefix_mapper("glm_loop_text", runtime) == physical
+    assert quant.quant_prefix_mapper("glm5_next_text", runtime) == runtime
 
 
 def test_config_registration_loads_nested_checkpoint_types(tmp_path):

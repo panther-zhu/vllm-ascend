@@ -20,18 +20,13 @@ from vllm_ascend.core.kv_cache_interface import (
 
 @dataclass(frozen=True, kw_only=True)
 class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
+    model_version: str = "glm54"
     kv_lora_rank: int
     qk_rope_head_dim: int
     contiguous_cache_components: bool = True
     max_tp_shards: int | None = 1
     uses_packed_sfa_main_cache: bool = False
     source_layer_index: int | None = field(default=None, compare=False)
-
-
-def is_glm54_model(config):
-    model = getattr(config, "model_config", None)
-    text = getattr(model, "hf_text_config", getattr(model, "hf_config", None))
-    return getattr(text, "model_type", None) == "glm_loop_text"
 
 
 def is_glm54_cache_groups(groups):
@@ -115,12 +110,23 @@ def glm54_cache_config(config, groups, num_blocks):
     )
 
 
-def allocate_glm54_cache(cache_config: KVCacheConfig, allocate):
-    """Allocate one dense slot for owners with disjoint block IDs."""
+def allocate_glm54_cache(cache_config: KVCacheConfig, runtime_groups, allocate, create_views):
+    """Use one dense allocation per slot, with identical planes for each alias."""
+    layouts = {}
+    for group, kernel_block_size in runtime_groups:
+        layout = group.backend.get_runtime_shapes_and_dtypes(
+            group.kv_cache_spec, cache_config.num_blocks, kernel_block_size=kernel_block_size
+        )
+        layouts.update(dict.fromkeys(group.layer_names, layout))
+
     result = {}
     for tensor in cache_config.kv_cache_tensors:
+        shapes, dtypes = layouts[tensor.layers[0]]
+        if any(layouts[name] != (shapes, dtypes) for name in tensor.layers[1:]):
+            raise ValueError("GLM-5.4 shared cache layers require matching component layouts")
         # A replanned descriptor's size can include the entire pool.
         raw = allocate(cache_config.num_blocks * tensor.block_stride)
-        for owner in tensor.layers:
-            result[owner] = raw
+        views = create_views(raw, shapes, dtypes)
+        for name in tensor.layers:
+            result[name] = views
     return result

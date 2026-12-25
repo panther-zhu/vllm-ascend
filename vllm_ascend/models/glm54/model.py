@@ -9,11 +9,10 @@ from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, Deeps
 from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.model_executor.models.utils import extract_layer_index
 
-from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import expand_glm54_config, remap_glm54_weight_name
-from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, interleaved_rope, register_mrope
+from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, register_mrope, use_model_rope
 
 
 def map_glm54_checkpoint_weight(name, tensor, quant_config):
@@ -119,10 +118,7 @@ class Glm54Model(DeepseekV2Model):
         self.aux_hidden_state_layers = ()
         expand_loop_moe_calls(vllm_config.compilation_config, first_moe_entry, layout)
         self.damp_gates = nn.ModuleList(DampGate(self.hidden_size) for _ in range(layout.cycles))
-        self.attention_impls = [layer.self_attn.mla_attn.impl for layer in sources.values()]
         register_mrope(self, self.config, self.device)
-        if any(not isinstance(impl, AscendSFAImpl) for impl in self.attention_impls):
-            raise ValueError("GLM-5.4 requires the Ascend SFA backend")
 
     def _run_layers(self, positions, hidden_states, residual, start, end):
         single_token = positions.shape[0] == 1
@@ -148,16 +144,11 @@ class Glm54Model(DeepseekV2Model):
         if intermediate_tensors is not None:
             raise ValueError("GLM-5.4 does not support pipeline intermediate tensors")
         hidden_states = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
-        implementations = getattr(self, "attention_impls", ())
-        if getattr(self, "rope_frequency", None) is not None:
-            rope = interleaved_rope(positions, self.rope_frequency, self.rope_axes, hidden_states.dtype)
-            for impl in implementations:
-                impl.position_rope = rope
-        positions = positions[0] if positions.ndim == 2 else positions
-        num_tokens = positions.shape[0]
         layout = self.loop_layout
         start, end = layout.start, layout.first_loop_end
-        try:
+        with use_model_rope(positions, self.rope_frequency, self.rope_axes, hidden_states.dtype):
+            positions = positions[0] if positions.ndim == 2 else positions
+            num_tokens = positions.shape[0]
             hidden_states, residual = self._run_layers(positions, hidden_states, None, 0, start)
             hidden_states = self._finish_region(hidden_states, residual, num_tokens)
             for pass_idx, gate in enumerate(self.damp_gates):
@@ -171,9 +162,6 @@ class Glm54Model(DeepseekV2Model):
             )
             hidden_states = self.norm(hidden_states) if residual is None else self.norm(hidden_states, residual)[0]
             return self._finish_region(hidden_states, None, num_tokens)
-        finally:
-            for impl in implementations:
-                impl.position_rope = None
 
 
 def check_cycle_gate_weights(loaded: set[str], cycles: int, prefix: str = "") -> None:

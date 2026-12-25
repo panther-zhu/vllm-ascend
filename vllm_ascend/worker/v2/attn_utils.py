@@ -97,7 +97,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import align_memory
-from vllm_ascend.models.glm54.cache_config import allocate_glm54_cache, is_glm54_model
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec, allocate_glm54_cache
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
@@ -926,10 +926,6 @@ def _allocate_kv_cache(
         Raw cache tensors or K/V tensor pairs, indexed by layer name.
     """
     vllm_config = get_current_vllm_config()
-    if is_glm54_model(vllm_config):
-        return allocate_glm54_cache(
-            kv_cache_config, lambda size: _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, device)
-        )
     # init kv cache tensors
     kv_cache_raw_tensors: dict[str, Any] = {}
     # prefill disaggregation need the addr of cache tensor be aligned with 2M
@@ -1693,20 +1689,28 @@ def allocate_kv_cache_main(
     if get_kvpp_allocation_plan(kv_cache_config) is not None:
         raise ValueError("KVPP requires unified KV cache allocation.")
 
-    raw_tensors = _allocate_kv_cache(
-        kv_cache_config,
-        shared_layers=shared_layers,
-        device=device,
-    )
+    if any(isinstance(group.kv_cache_spec, Glm54WindowCacheSpec) for group in attn_groups):
+        caches = allocate_glm54_cache(
+            kv_cache_config,
+            _runtime_cache_groups(attn_groups, kernel_block_sizes),
+            lambda size: _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, device),
+            create_contiguous_cache_component_views,
+        )
+    else:
+        raw_tensors = _allocate_kv_cache(
+            kv_cache_config,
+            shared_layers=shared_layers,
+            device=device,
+        )
 
-    caches = _reshape_kv_cache_v2(
-        attn_groups=attn_groups,
-        kv_cache_raw_tensors=raw_tensors,
-        cache_dtype=vllm_config.cache_config.cache_dtype,
-        kernel_block_sizes=kernel_block_sizes,
-        shared_kv_cache_layers=shared_layers,
-        kv_cache_config=kv_cache_config,
-    )
+        caches = _reshape_kv_cache_v2(
+            attn_groups=attn_groups,
+            kv_cache_raw_tensors=raw_tensors,
+            cache_dtype=vllm_config.cache_config.cache_dtype,
+            kernel_block_sizes=kernel_block_sizes,
+            shared_kv_cache_layers=shared_layers,
+            kv_cache_config=kv_cache_config,
+        )
     if vllm_version_is("0.35.0"):
         return caches
     group_sizes = tuple(
@@ -1768,7 +1772,6 @@ def _reshape_kv_cache_v2(
     vllm_config = get_current_vllm_config()
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_kv_cache_layers)
     kv_caches: dict[str, Any] = {}
-    glm54 = is_glm54_model(vllm_config)
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
     # Shared slabs hold QSA/GDN slots and indexer regions; PLE/hidden banks are private.
@@ -1796,15 +1799,6 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
-
-            if glm54:
-                shapes, dtypes = group.backend.get_runtime_shapes_and_dtypes(
-                    kv_cache_spec, kv_cache_config.num_blocks, kernel_block_size=kernel_block_size
-                )
-                kv_caches[layer_name] = create_contiguous_cache_component_views(
-                    kv_cache_raw_tensors[layer_name], shapes, dtypes
-                )
-                continue
 
             if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
                 kv_caches[layer_name] = _reshape_packed_attention_cache(

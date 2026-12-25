@@ -115,6 +115,8 @@ def _map_quantization_config(quant, language_prefix):
                         break
                 names.append(name.replace(".self_attn.indexers_proj.", ".self_attn.indexer.weights_proj."))
             quant[key] = names
+    if quant.get("quant_method") == "mxfp8" and not quant.get("ignored_layers") and quant.get("modules_to_not_convert"):
+        quant["ignored_layers"] = [*quant["modules_to_not_convert"], "lm_head", "*.head"]
     return quant
 
 

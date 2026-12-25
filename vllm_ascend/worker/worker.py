@@ -121,7 +121,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
-from vllm_ascend.models.glm54.cache_config import is_glm54_cache_groups
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -961,15 +960,14 @@ class NPUWorker(GPUWorker):
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
         if not kv_cache_groups or get_shared_backing_layers(kv_cache_groups):
             return available_memory
-        if is_glm54_cache_groups(kv_cache_groups):
-            return available_memory
-        # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
+        # The DSV4/V4.1, GLM-Next and GLM-5.4 planners already account for shared
         # physical storage across all groups. Their budgets must not take the
         # generic per-layer scale, including when the runner uses sparse SFA.
         for group in kv_cache_groups:
             specs = get_group_layer_layouts(group).values()
             if any(
-                getattr(spec, "model_version", None) in {"deepseek_v4", "deepseek_v41", "glm5_next"} for spec in specs
+                getattr(spec, "model_version", None) in {"deepseek_v4", "deepseek_v41", "glm5_next", "glm54"}
+                for spec in specs
             ):
                 return available_memory
 

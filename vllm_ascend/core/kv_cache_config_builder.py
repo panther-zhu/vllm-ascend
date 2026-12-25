@@ -90,11 +90,11 @@ from vllm_ascend.models.glm5next.cache_config import (
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
 from vllm_ascend.models.glm54.cache_config import (
+    Glm54WindowCacheSpec,
     glm54_cache_config,
     glm54_cache_groups,
     glm54_pool_bytes,
     is_glm54_cache_groups,
-    is_glm54_model,
 )
 from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
 from vllm_ascend.models.kimi_k3.cache_config import (
@@ -283,7 +283,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             )
             return [legacy_group_view(group) for group in native]
 
-        if is_glm54_model(vllm_config):
+        if any(isinstance(spec, Glm54WindowCacheSpec) for spec in specs.values()):
             groups = glm54_cache_groups(vllm_config, specs)
         elif is_step5_kv_cache_spec(specs):
             groups = get_step5_kv_cache_groups(vllm_config, specs, default_groups)

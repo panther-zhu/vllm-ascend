@@ -151,9 +151,10 @@ class Glm5NextVisionAttention(nn.Module):
         embed_dim: int,
         num_heads: int,
         projection_size: int,
-        attention_bias: bool = True,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        attention_bias: bool = True,
     ) -> None:
         super().__init__()
         use_data_parallel = is_vit_use_data_parallel()
@@ -265,9 +266,10 @@ class Glm5NextVisionBlock(nn.Module):
         mlp_hidden_dim: int,
         swiglu_limit: float | None,
         norm_layer: partial[nn.Module] | None = None,
-        attention_bias: bool = True,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        attention_bias: bool = True,
     ) -> None:
         super().__init__()
         if norm_layer is None:
@@ -364,6 +366,8 @@ class Glm5NextPatchMerger(nn.Module):
 
 
 class Glm5NextVisionTransformer(nn.Module):
+    _ROPE_MAX_POSITION = _VISION_ROPE_MAX_POSITION
+
     # Stacked-weight remap for the GLM-OCR/GLM-4V vision checkpoint layout.
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
@@ -383,7 +387,9 @@ class Glm5NextVisionTransformer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         input_norm: nn.Module | None = None,
+        *,
         apply_swiglu_limit: bool = True,
+        attention_bias: bool = True,
     ) -> None:
         super().__init__()
         self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
@@ -418,10 +424,9 @@ class Glm5NextVisionTransformer(nn.Module):
 
         norm_layer = partial(RMSNorm, eps=norm_eps)
         head_dim = self.hidden_size // self.num_heads
-        attention_bias = getattr(vision_config, "attention_bias", True)
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
-            max_position=_VISION_ROPE_MAX_POSITION if apply_swiglu_limit else 32768,
+            max_position=self._ROPE_MAX_POSITION,
             is_neox_style=True,
             rope_parameters={"partial_rotary_factor": 0.5},
         )
@@ -471,6 +476,9 @@ class Glm5NextVisionTransformer(nn.Module):
     def device(self) -> torch.device:
         return self.patch_embed.proj.weight.device
 
+    def _rotary_cos_sin(self, max_grid_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.rotary_pos_emb.get_cos_sin(max_grid_size)
+
     def rot_pos_emb(self, grid_thw: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         pos_ids_per_grid = []
         for t, h, w in grid_thw:
@@ -500,16 +508,7 @@ class Glm5NextVisionTransformer(nn.Module):
         pos_ids = torch.cat(pos_ids_per_grid, dim=0)
         max_grid_size = max(max(h, w) for _, h, w in grid_thw)
 
-        cos, sin = self.rotary_pos_emb.get_cos_sin(max_grid_size)
-        if cos.shape[0] < max_grid_size:
-            # Single-strip encoder graph capture grids ([[1, m, budget * m]])
-            # can exceed the cached table length for very large token budgets;
-            # compute the rotary table directly instead of indexing out of bounds.
-            inv_freq = self.rotary_pos_emb._compute_inv_freq(self.rotary_pos_emb.base)
-            t = torch.arange(max_grid_size, device=inv_freq.device, dtype=torch.float)
-            freqs = torch.einsum("i,j -> ij", t, inv_freq)
-            cos = freqs.cos().to(device=cos.device, dtype=cos.dtype)
-            sin = freqs.sin().to(device=sin.device, dtype=sin.dtype)
+        cos, sin = self._rotary_cos_sin(max_grid_size)
 
         pos_ids = pos_ids.to(cos.device, non_blocking=True)
         cos_combined = cos[pos_ids].flatten(1)

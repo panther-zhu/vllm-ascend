@@ -6,6 +6,14 @@ from dataclasses import dataclass
 import regex as re
 
 
+def is_glm_loop_sfa(text_config) -> bool:
+    return getattr(text_config, "model_type", None) in ("glm_loop_text", "glm_loop_mtp")
+
+
+def uses_glm54_mrope(text_config) -> bool:
+    return is_glm_loop_sfa(text_config) and "mrope_section" in (getattr(text_config, "rope_parameters", None) or {})
+
+
 @dataclass(frozen=True)
 class Glm54Layout:
     start: int
@@ -54,14 +62,17 @@ class Glm54Layout:
         return layout
 
 
-def indexer_checkpoint_prefix(prefix, config):
+def glm54_checkpoint_prefix(prefix: str, config, *, indexer: bool = False) -> str:
     if getattr(config, "model_type", None) != "glm_loop_text":
+        return prefix
+    if not indexer and not hasattr(config, "loop_physical_num_hidden_layers"):
         return prefix
     layout = Glm54Layout.from_config(config)
 
     def remap(match):
         slot = int(match[2])
-        if not layout.coda_start <= slot < layout.effective_layers:
+        # Only first-pass layers and the coda own indexers.
+        if indexer and not layout.coda_start <= slot < layout.effective_layers:
             return match[0]
         return f"{match[1]}{layout.physical_layer(slot)}"
 
