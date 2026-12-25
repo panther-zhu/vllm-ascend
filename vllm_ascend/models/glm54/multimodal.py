@@ -14,7 +14,6 @@ from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.model_executor.models.utils import WeightsMapper, init_vllm_registered_model, maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
-from vllm_ascend.device import get_current_hardware_profile
 from vllm_ascend.models.glm5next.multimodal import (
     Glm5NextMultiModalProcessor,
     Glm5NextProcessingInfo,
@@ -189,8 +188,8 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
         self.set_moe_parameters()
 
     def load_weights(self, weights):
-        if get_current_hardware_profile().skip_standalone_mtp_rotation_weight:
-            weights = ((name, tensor) for name, tensor in weights if name != "rot.weight")
+        # The standalone rotation tensor belongs to MTP, which loads it separately.
+        weights = ((name, tensor) for name, tensor in weights if name != "rot.weight")
         return super().load_weights(weights)
 
     def set_moe_parameters(self):
