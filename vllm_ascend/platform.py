@@ -146,12 +146,7 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
-        text_config = getattr(vllm_config.model_config, "hf_text_config", None)
-        return getattr(
-            type(text_config),
-            "ascend_kv_cache_config_builder_cls",
-            "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder",
-        )
+        return "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
 
     @property
     def pass_key(self) -> str:

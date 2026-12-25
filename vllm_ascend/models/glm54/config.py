@@ -52,7 +52,6 @@ class GlmLoopTextConfig(GlmMoeDsaConfig):
     model_type = "glm_loop_text"
     base_config_key = "text_config"
     ignore_keys_at_rope_validation = {"mrope_section"}
-    ascend_kv_cache_config_builder_cls = "vllm_ascend.models.glm54.cache_config.Glm54KVCacheConfigBuilder"
 
     loop_prelude_layers: int = 26
     loop_layers: int = 28

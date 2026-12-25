@@ -21,6 +21,7 @@ from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.core.test_kv_cache_config_builder import builder_inputs
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -101,21 +102,26 @@ def make_groups(config, specs):
 @pytest.mark.parametrize(
     "requested,expected", [(None, KVCacheLayout.LBNHC), ("LBHNC", KVCacheLayout.LBHNC), ("BLHNC", None)]
 )
-def test_init_cache_with_replicated_window(monkeypatch, requested, expected):
+@pytest.mark.parametrize("dcp_size", [1, 4])
+def test_init_cache_with_replicated_window(monkeypatch, requested, expected, dcp_size):
     config = make_config()
+    assert type(make_builder(config)) is AscendKVCacheConfigBuilder
     config.kv_transfer_config = None
     config.cache_config.kv_cache_layout = None
     config.cache_config.enable_extensible_kv_cache = False
     config.num_reprefillable_tokens = 0
     config.max_in_flight_tokens = 256
     config.model_config.original_max_model_len = config.model_config.max_model_len
-    config.parallel_config.tensor_parallel_size = config.parallel_config.pipeline_parallel_size = 1
+    config.parallel_config.pipeline_parallel_size = 1
+    config.parallel_config.tensor_parallel_size = config.parallel_config.decode_context_parallel_size = dcp_size
     monkeypatch.setattr(
         current_platform, "get_kv_cache_config_builder_cls", NPUPlatform.get_kv_cache_config_builder_cls
     )
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", requested)
 
     specs = make_specs(layers=1, loop_layers=())
+    indexer = "model.layers.0.indexer"
+    specs[indexer] = replace(specs[indexer], sfa_dcp_replicated_indexer_size=dcp_size)
     main = specs["model.layers.0.attn"]
     source = SimpleNamespace(
         layer_name="model.layers.0.attn",
@@ -144,6 +150,19 @@ def test_init_cache_with_replicated_window(monkeypatch, requested, expected):
     assert plan.kv_cache_layout == expected.name
     assert plan.num_blocks == 16
     assert plan.kv_cache_tensors[0].layers == [source.layer_name, window.layer_name]
+
+
+@pytest.mark.skipif(
+    not hasattr(KVCacheConfigBuilder, "filter_kv_cache_layouts"),
+    reason="vLLM 0.35.0 resolves layouts before consulting the platform builder",
+)
+def test_replicated_draft_keeps_default_layout_restrictions():
+    config = make_config()
+    specs = make_specs(layers=1, loop_layers=())
+    specs["model.layers.1.attn"] = replace(specs["model.layers.0.attn"], dcp_sharded=False, is_draft=True)
+    layers = tuple(builder_inputs(specs).values())
+    with pytest.raises(ValueError, match="block-outer"):
+        make_builder(config).filter_kv_cache_layouts(config, [KVCacheLayout.LBNHC], layers)
 
 
 def test_native_pages_and_indexer_ownership_survive_grouping():
@@ -214,7 +233,11 @@ def test_later_cycles_in_one_group_do_not_share_an_allocation():
         specs[f"model.layers.{slot}.attn"] = replace(window_spec, source_layer_index=2)
     config = make_config()
     groups = make_groups(config, specs)
-    plan = make_builder(config).get_kv_cache_config_from_groups(config, groups, 8)
+    builder = make_builder(config)
+    cost = sum(spec.page_size_bytes for spec in specs.values()) - window_spec.page_size_bytes
+    assert _pool_bytes_per_block_from_builder(builder, config, groups) == cost
+    plan = builder.get_kv_cache_config_from_groups(config, groups, 8)
+    assert {tensor.size for tensor in plan.kv_cache_tensors} == {8 * cost}
 
     owners = {name: index for index, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
     assert owners["model.layers.3.attn"] == owners["model.layers.2.attn"]
