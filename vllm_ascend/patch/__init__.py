@@ -1213,13 +1213,14 @@
 #      `vllm.transformers_utils.model_arch_config_convertor`,
 #      `vllm.model_executor.models.config`
 #    Why:
-#       The GLM Loop checkpoint config is not recognized upstream.
+#       The pinned vLLM revision does not register GLM Loop checkpoint configs.
 #    How:
 #       Register config types, MLA architecture metadata and model validation.
-#    Related PR (if no, explain why):
-#       No upstream PR; registration accompanies this Ascend model adapter.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/77220
 #    Future Plan:
-#       Remove once equivalent config support is available in vLLM.
+#       Reuse native GLM Loop config registration once supported vLLM versions
+#       provide it and the Ascend attention, cache and quantization hooks are preserved.
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
