@@ -59,6 +59,9 @@ class Glm54Model(DeepseekV2Model):
         self._allow_aot_compile = False
         self.do_not_compile = True
         self.loop_layout = layout = validate_glm54_config(vllm_config)
+        # Ascend finalizes MoE sequence parallelism after the model config hook.
+        if vllm_config.parallel_config.use_sequence_parallel_moe:
+            raise ValueError("GLM-5.4 does not support MoE sequence parallelism. Disable FlashComm1.")
         self.config = vllm_config.model_config.hf_config
         expand_glm54_config(self.config, layout)
         self.hidden_size = self.config.hidden_size

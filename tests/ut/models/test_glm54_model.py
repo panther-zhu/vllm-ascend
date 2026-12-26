@@ -132,6 +132,18 @@ def test_text_model_rejects_unsupported_runtime_modes(mode):
         validate_glm54_config(value)
 
 
+def test_model_rejects_moe_sequence_parallelism_after_platform_setup():
+    value = config()
+    value.parallel_config.tensor_parallel_size = 2
+    value.parallel_config.enable_expert_parallel = True
+    value.parallel_config.use_sequence_parallel_moe = True
+
+    # The platform can still disable SP after the early model config hook.
+    glm54_config.Glm54ModelConfig.verify_and_update_config(value)
+    with pytest.raises(ValueError, match="MoE sequence parallelism"):
+        Glm54Model(vllm_config=value)
+
+
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
 def test_supported_config(tp_size, dp_size):
     value = config()
