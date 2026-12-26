@@ -89,7 +89,12 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
     layers = {}
     for name, spec in specs.items():
         backend = indexer if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa
-        layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
+        layers[name] = Mock(
+            spec=attn_utils.MLAAttention,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            get_attn_backend=lambda backend=backend: backend,
+        )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: layers)
     allocated = []

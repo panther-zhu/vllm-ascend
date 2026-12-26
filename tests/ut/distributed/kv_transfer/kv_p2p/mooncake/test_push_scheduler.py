@@ -23,7 +23,7 @@ from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import (
     make_group,
     make_mamba_spec,
 )
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -197,7 +197,12 @@ def window_scheduler(scheduler):
             dcp_sharded=False,
         )
         scheduler.group_block_size = [alignment, 128]
-        scheduler.kv_cache_groups = [None, KVCacheGroupSpec(["window"], spec)]
+        scheduler.kv_cache_groups = [
+            make_group(make_full_spec(alignment)),
+            make_group(
+                spec, SlidingWindowManager.config(sliding_window=128, extra_retained_tokens=spec.extra_retained_tokens)
+            ),
+        ]
         scheduler.group_unique_specs = [[SimpleNamespace(dcp_sharded=False)], [spec]]
         scheduler._window_alignment, scheduler._retained_window_groups = scheduler._resolve_retained_window_groups()
         scheduler.metaserver_client = Mock()

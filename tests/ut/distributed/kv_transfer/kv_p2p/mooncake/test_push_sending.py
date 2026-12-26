@@ -2354,11 +2354,9 @@ def test_swa_rejects_incompatible_layout(worker, p_page, d_page, p_scale, d_scal
 
 @pytest.mark.parametrize("computed,prefill_start", [(0, 8), (12, 12)])
 def test_swa_push_streams_backed_windows_before_source_retirement(worker, computed, prefill_start):
-    spec = Mock(spec=push_worker.SlidingWindowSpec)
-    spec.sliding_window = 4
-    spec.num_retained_tokens = 3
-    spec.is_circular = False
+    spec = make_attention_spec(4)
     worker.kv_cache_specs = [spec]
+    worker.kv_cache_config.kv_cache_groups = [make_group(spec, SlidingWindowManager.config(sliding_window=4))]
     params = target_params()
     params.update(
         remote_block_ids=[[0, 0, 12, 13, 14, 15]],
@@ -2393,11 +2391,9 @@ def test_swa_push_streams_backed_windows_before_source_retirement(worker, comput
 
 @pytest.mark.parametrize("origin", ["local", "pool", "missing"])
 def test_push_reuses_checkpoint_page_and_skips_unrequested_window(worker, origin):
-    spec = Mock(spec=push_worker.SlidingWindowSpec)
-    spec.sliding_window = 4
-    spec.num_retained_tokens = 3
-    spec.is_circular = False
+    spec = make_attention_spec(4)
     worker.kv_cache_specs = [spec]
+    worker.kv_cache_config.kv_cache_groups = [make_group(spec, SlidingWindowManager.config(sliding_window=4))]
     # P resumes at 12. Its cached page 2 backs the checkpoint. D only
     # requests this page and the two live pages around position 21.
     params = target_params()
