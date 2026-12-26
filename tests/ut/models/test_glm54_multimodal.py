@@ -243,6 +243,17 @@ def test_vision_transformer_plumbs_attention_bias(monkeypatch, cpu_vllm_config):
     assert tower.rotary_pos_emb.max_position_embeddings == 8192
 
 
+def test_target_leaves_only_standalone_rotation_weight_to_mtp():
+    model = Glm54ForConditionalGeneration.__new__(Glm54ForConditionalGeneration)
+    weights = [
+        ("rot.weight", torch.ones(1)),
+        ("model.layers.0.rot.weight", torch.ones(1)),
+        ("lm_head.weight", torch.ones(1)),
+    ]
+    with patch.object(Glm54ForConditionalGeneration.__base__, "load_weights", side_effect=list):
+        assert model.load_weights(iter(weights)) == weights[1:]
+
+
 def test_glm54_wrapper_protocols_weight_mapping_and_device_norm(monkeypatch, tmp_path, cpu_vllm_config):
     assert supports_mrope(Glm54ForConditionalGeneration)
     assert supports_encoder_cudagraph(Glm54ForConditionalGeneration)
