@@ -103,7 +103,7 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
         self.enable_sparse_li_c4 = dtype == "mxfp4" and quant_type == "W8A8_MXFP8"
         self.enable_sparse_li_c8 = dtype in ("int8", "fp8") and quant_type in ("INT8_DYNAMIC", "W8A8_MXFP8")
         if dtype == "int8" and quant_type == "W8A8_DYNAMIC":
-            self.enable_sparse_li_c8 = get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            self.enable_sparse_li_c8 = get_current_hardware_profile().supports(HardwareCapability.SPARSE_LI_C8)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
