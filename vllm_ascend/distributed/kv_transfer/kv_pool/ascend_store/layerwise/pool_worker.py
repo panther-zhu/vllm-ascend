@@ -1376,7 +1376,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         )
 
             mask[window] = True
-            masks[group] = cast(Sequence[bool], mask)
+            masks[group] = mask.tolist() if include_checkpoint else cast(Sequence[bool], mask)
 
     def _include_push_checkpoint(
         self, request: ReqMeta, masks: tuple[Sequence[bool] | None, ...]
