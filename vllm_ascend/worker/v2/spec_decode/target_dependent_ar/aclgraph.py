@@ -26,6 +26,8 @@ from vllm_ascend.ascend_forward_context import (
     select_draft_moe_comm_routes,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.utils import is_drafter_moe_model
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
@@ -60,7 +62,11 @@ def dispatch_draft_prefill_cg_and_sync_dp(manager, num_reqs, num_tokens, uniform
 
 def get_draft_prefill_cudagraph_mode(vllm_config: VllmConfig, cudagraph_mode: CUDAGraphMode) -> CUDAGraphMode:
     """Capture uniform PCP draft forwards, keeping mixed prefills eager/PW."""
-    if vllm_config.parallel_config.prefill_context_parallel_size <= 1:
+    # A2 cannot capture MoE dispatch in mixed FULL draft graphs. Preserve decode capture.
+    skip_mixed_full = (
+        get_ascend_device_type() == AscendDeviceType.A2 and cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL
+    )
+    if vllm_config.parallel_config.prefill_context_parallel_size <= 1 and not skip_mixed_full:
         return cudagraph_mode
     if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL:
         return (
