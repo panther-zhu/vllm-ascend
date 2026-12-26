@@ -10,7 +10,11 @@ from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, AscendSFAMetadata, AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse.c8 import compact_c8_indices
+from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
+from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
 
 def _bank_state(
@@ -67,6 +71,32 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
         super().__init__(vllm_indexer, qk_rope_head_dim)
         self.is_rope_neox_style = False
         self.use_torch_npu_lightning_indexer = True
+
+    def _configure_mtp_cache(self, vllm_config):
+        # The target's expanded layer IDs cannot identify the physical predictor.
+        description = getattr(vllm_config.quant_config, "quant_description", None) or {}
+        prefix = self.k_cache.prefix.removesuffix(".k_cache")
+        quant_type = description.get(f"{prefix}.quant_type", description.get(f"{prefix}.wq_b.weight"))
+        if quant_type is None:
+            return
+
+        dtype = vllm_config.attention_config.indexer_kv_dtype
+        self.enable_sparse_li_c4 = dtype == "mxfp4" and quant_type == "W8A8_MXFP8"
+        self.enable_sparse_li_c8 = dtype in ("int8", "fp8") and quant_type in ("INT8_DYNAMIC", "W8A8_MXFP8")
+        if dtype == "int8" and quant_type == "W8A8_DYNAMIC":
+            self.enable_sparse_li_c8 = get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+        if self.enable_sparse_li_c4:
+            self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
+            self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
+        elif self.enable_sparse_li_c8:
+            self.c8_k_cache_dtype, self.c8_k_scale_cache_dtype = (
+                (torch.int8, torch.float16) if dtype == "int8" else (torch.float8_e4m3fn, torch.float32)
+            )
+
+    def _build_cache_spec(self, source, vllm_config):
+        if vllm_config.model_config.hf_config.model_type == GLM54_MTP_TYPE:
+            self._configure_mtp_cache(vllm_config)
+        return super()._build_cache_spec(source, vllm_config)
 
     @classmethod
     def supports_fused_cache_store(cls) -> bool:

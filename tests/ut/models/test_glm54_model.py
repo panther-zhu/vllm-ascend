@@ -88,7 +88,7 @@ def config():
     )
 
 
-@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "pd", "dtype", "cache", "dbo"])
+@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "spec", "pd", "dtype", "cache", "dbo"])
 def test_unsupported_execution_is_rejected(field):
     value = config()
     if field == "enforce_eager":
@@ -99,7 +99,7 @@ def test_unsupported_execution_is_rejected(field):
         value.parallel_config.tensor_parallel_size = 3
     elif field == "quant":
         value.quant_config = object()
-    elif field == "mtp":
+    elif field == "spec":
         value.speculative_config = object()
     elif field == "pd":
         value.kv_transfer_config = SimpleNamespace(kv_connector="OtherConnector")
@@ -113,7 +113,7 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("mode", ["hisparse", "pcp", "dcp", "eplb", "mtp", "pd"])
+@pytest.mark.parametrize("mode", ["hisparse", "pcp", "dcp", "eplb", "eagle", "pd"])
 def test_text_model_rejects_unsupported_runtime_modes(mode):
     value = config()
     if mode == "hisparse":
@@ -124,8 +124,8 @@ def test_text_model_rejects_unsupported_runtime_modes(mode):
         value.parallel_config.decode_context_parallel_size = 2
     elif mode == "eplb":
         value.parallel_config.enable_eplb = True
-    elif mode == "mtp":
-        value.speculative_config = SimpleNamespace(method="mtp")
+    elif mode == "eagle":
+        value.speculative_config = SimpleNamespace(method="eagle")
     else:
         value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
     with pytest.raises(ValueError, match="GLM-5.4"):
@@ -142,6 +142,12 @@ def test_model_rejects_moe_sequence_parallelism_after_platform_setup():
     glm54_config.Glm54ModelConfig.verify_and_update_config(value)
     with pytest.raises(ValueError, match="MoE sequence parallelism"):
         Glm54Model(vllm_config=value)
+
+
+def test_mtp_is_supported():
+    value = config()
+    value.speculative_config = SimpleNamespace(method="mtp")
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
