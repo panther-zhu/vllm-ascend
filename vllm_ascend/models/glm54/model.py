@@ -8,6 +8,7 @@ from vllm.model_executor.models import deepseek_v2
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2Model, DeepseekV2MoE
 from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
 
 from vllm_ascend.ascend_forward_context import loop_pass
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
@@ -87,9 +88,11 @@ class Glm54Model(DeepseekV2Model):
             raise ValueError("GLM-5.4 loop layers require a preceding full indexer")
         sources = {}
         current_buffer = buffer
+        hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+        index_group_builder = None
 
         def build_slot(prefix):
-            nonlocal current_buffer
+            nonlocal current_buffer, index_group_builder
             slot = extract_layer_index(prefix)
             physical = layout.physical_layer(slot)
             if layout.first_loop_end <= slot < layout.coda_start:
@@ -97,11 +100,15 @@ class Glm54Model(DeepseekV2Model):
             if pattern[slot] == "F":
                 retained = first_anchor <= slot < layout.first_loop_end
                 current_buffer = torch.empty_like(buffer) if retained else buffer
+                if hisparse:
+                    index_group_builder = SparseMLAIndexGroupBuilder(
+                        current_buffer, get_sparse_mla_index_group_max_rows(vllm_config)
+                    )
             layer = DeepseekV2DecoderLayer(
                 vllm_config=vllm_config,
                 prefix=prefix,
                 topk_indices_buffer=current_buffer,
-                index_group_builder=None,
+                index_group_builder=index_group_builder,
             )
             sources[physical] = layer
             return layer
@@ -227,3 +234,7 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
         }
         if missing := required - loaded:
             raise ValueError(f"GLM-5.4 checkpoint is missing cycle gate tensors: {sorted(missing)}")
+
+
+Glm54DummyModel = Glm54Model
+Glm54DummyForCausalLM = Glm54ForCausalLM

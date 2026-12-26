@@ -25,7 +25,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_mtp import AscendDeepSeekMTP
 from vllm_ascend.models.glm54 import mtp
-from vllm_ascend.models.glm54.config import GlmLoopConfig, Glm54ModelConfig
+from vllm_ascend.models.glm54.config import Glm54ModelConfig, GlmLoopConfig
 from vllm_ascend.models.glm54.loop import register_mrope
 from vllm_ascend.models.glm54.mtp import Glm54MTP
 from vllm_ascend.ops import mla
