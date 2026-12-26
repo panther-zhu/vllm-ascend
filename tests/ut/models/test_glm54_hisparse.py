@@ -16,10 +16,11 @@ from tests.ut.models.test_glm54_model import attention_update as cpu_attention_u
 from tests.ut.models.test_glm54_model import config
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.binding import _bind_glm54_window_views
 from vllm_ascend.models.glm54 import hisparse as sparse
-from vllm_ascend.models.glm54.cache_config import Glm54KVCacheConfigBuilder, Glm54WindowCacheSpec
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.models.glm54.config import GlmLoopConfig, validate_glm54_config
 from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
 
@@ -163,7 +164,7 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
         uses_packed_sfa_main_cache=True,
         block_stride_alignment=128 * 656,
     )
-    builder = Glm54KVCacheConfigBuilder()
+    builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(value, builder_inputs(specs))
     expected = {name for group in original.kv_cache_groups for name in group.layer_names} | {"window"}
     assert expected == {name for group in groups for name in group.layer_names}
@@ -221,7 +222,7 @@ def test_window_layers_do_not_inflate_shared_hisparse_pages(dtype):
             for layer in range(26, 54)
         }
     )
-    builder = Glm54KVCacheConfigBuilder()
+    builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(value, builder_inputs(specs))
     windows = [group for group in groups if isinstance(get_group_layout(group), Glm54WindowCacheSpec)]
     others = [group for group in groups if not isinstance(get_group_layout(group), Glm54WindowCacheSpec)]
