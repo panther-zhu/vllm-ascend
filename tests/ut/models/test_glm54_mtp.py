@@ -43,6 +43,7 @@ def test_mtp_uses_physical_layers_before_and_after_target_expansion(multimodal):
     config = GlmLoopConfig(
         text_config={
             "num_hidden_layers": 3,
+            "first_k_dense_replace": 1,
             "num_nextn_predict_layers": 1,
             "loop_prelude_layers": 1,
             "loop_layers": 1,
@@ -99,7 +100,10 @@ def make_draft(quant=None, *, target=None, num_hidden_layers=3, prefix=""):
             "num_hidden_layers": num_hidden_layers,
             "num_nextn_predict_layers": 1,
             "n_routed_experts": 1,
-            "rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000},
+            "first_k_dense_replace": 1,
+            "loop_prelude_layers": 1,
+            "loop_layers": 1,
+            "loop_coda_layers": num_hidden_layers - 2,
         }
     )
     draft = SpeculativeConfig.hf_config_override(config)
@@ -118,6 +122,7 @@ def make_draft(quant=None, *, target=None, num_hidden_layers=3, prefix=""):
         model.model.layers = nn.ModuleDict()
 
     with (
+        patch.object(mtp, "current_platform", SimpleNamespace(device_type="cpu")),
         patch.object(AscendDeepSeekMTP, "__init__", initialize),
         patch.object(mtp, "get_draft_quant_config", return_value=quant),
     ):

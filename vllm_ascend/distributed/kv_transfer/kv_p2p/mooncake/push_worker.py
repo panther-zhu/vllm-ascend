@@ -812,7 +812,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_scale = pp.block_size_scales[remote_index][0]
             if stream_window:
                 block_size = page_size // local_scale
-                earliest = max(0, params["retained_window_start"] - (spec.sliding_window - 1))
+                earliest = max(0, params["retained_window_start"] - (group.manager_config.params.sliding_window - 1))
                 start = max(start, earliest // block_size * block_size)
                 if not final:
                     end = end // block_size * block_size

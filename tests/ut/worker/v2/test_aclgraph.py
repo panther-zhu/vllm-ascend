@@ -259,10 +259,6 @@ def test_a2_draft_prefill_skips_full_mixed_graph(device_type, pcp_size, mode, ex
         patch.object(SpeculatorCudaGraphManager, "__init__", _parent_init),
         patch.object(SpeculatorCudaGraphManager, "needs_capture", return_value=False),
         patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.collect_sorted_captured_token_sizes",
-            return_value=[4],
-        ),
-        patch(
             "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.get_ascend_device_type",
             return_value=AscendDeviceType[device_type],
         ),
@@ -271,6 +267,7 @@ def test_a2_draft_prefill_skips_full_mixed_graph(device_type, pcp_size, mode, ex
             _graph_config(pcp_size=pcp_size),
             torch.device("cpu"),
             CUDAGraphMode[mode],
+            is_draft_model_prefill=True,
             **_query_shape(2),
         )
     assert manager.cudagraph_mode == CUDAGraphMode[expected]

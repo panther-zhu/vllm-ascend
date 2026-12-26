@@ -2422,4 +2422,7 @@ def test_push_reuses_checkpoint_page_and_skips_unrequested_window(worker, origin
         assert "not resident" in error
         return
     assert error is None and done["retained_window_start"] == 12
-    assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1096, 1160], [10384, 10448], [32, 64])
+    # A local prefix can be sent before the forward pass. A pool hit joins the live pages after restore.
+    writes = worker.engine.batch_transfer_sync_write.call_args_list
+    transfers = [transfer for write in writes for transfer in zip(*write.args[1:], strict=True)]
+    assert transfers == [(1096, 10384, 32), (1160, 10448, 64)]

@@ -48,6 +48,8 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
     config = _runtime(106, 2, "glm_loop_text", layerwise_independent_layers=fixed)
     config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
     config.cache_config.prefix_cache_retention_interval = None
+    config.cache_config.cache_dtype = "auto"
+    config.model_config.use_mla = True
     args = dict(
         block_size=128, num_kv_heads=1, head_size=656 if packed else 576, dtype=torch.int8 if packed else torch.bfloat16
     )
@@ -91,6 +93,7 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
         backend = indexer if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa
         layers[name] = Mock(
             spec=attn_utils.MLAAttention,
+            kv_sharing_target_layer_name=None,
             kv_lora_rank=512,
             qk_rope_head_dim=64,
             get_attn_backend=lambda backend=backend: backend,

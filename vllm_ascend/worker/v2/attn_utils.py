@@ -1602,7 +1602,18 @@ def _can_use_unified_kv_cache(
 ) -> bool:
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and get_kvpp_allocation_plan(kv_cache_config) is None:
+    # GLM-5.4 deliberately aliases full and window layers across groups. Its
+    # backends own the matching plane layouts and explicitly opt into unified views.
+    glm_shared_views = (
+        model_type == "glm_loop_text"
+        and bool(attn_groups)
+        and all(getattr(group.backend, "supports_unified_kv_cache", False) is True for group in attn_groups)
+    )
+    if (
+        not glm_shared_views
+        and model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES
+        and get_kvpp_allocation_plan(kv_cache_config) is None
+    ):
         return False
     return (
         layout.is_layer_compact
@@ -1617,7 +1628,7 @@ def _can_use_unified_kv_cache(
             for group in attn_groups
             for name in group.layer_names
         )
-        and not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups, layout)
+        and (glm_shared_views or not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups, layout))
     )
 
 

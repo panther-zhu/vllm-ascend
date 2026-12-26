@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -98,11 +99,13 @@ def make_specs(layers=6, index_stride=2, loop_layers=(2, 3)):
 def make_config():
     text = GlmLoopTextConfig(architectures=["GlmLoopForCausalLM"])
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=text, hf_text_config=text, max_model_len=1024),
+        model_config=SimpleNamespace(hf_config=text, hf_text_config=text, max_model_len=1024, use_mla=True),
         attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
+        cache_config=SimpleNamespace(
+            cache_dtype="auto", num_gpu_blocks_override=None, prefix_cache_retention_interval=None
+        ),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
 
@@ -416,6 +419,27 @@ def test_grouping_depends_on_retention_and_not_registration_order():
     assert set(groups[2].layer_names) == {"model.layers.3.loop_kv"}
 
 
+@pytest.mark.parametrize("second_opt_in", [True, False])
+def test_shared_window_allocation_requires_all_backends_to_opt_in(second_opt_in):
+    config = make_config()
+    builder = make_builder(config)
+    groups = builder.get_kv_cache_groups(config, builder_inputs(make_specs()))
+    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=8)
+    sfa, indexer = config.model_config.hf_text_config.get_ascend_mla_backends()
+    other = indexer if second_opt_in else type("LegacyIndexer", (indexer,), {"supports_unified_kv_cache": False})
+    attn_groups = [
+        SimpleNamespace(
+            backend=other if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa,
+            layer_names=[name],
+            kv_cache_spec=spec,
+        )
+        for group in groups
+        for name, spec in group.kv_cache_specs.items()
+    ]
+    assert attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups) is second_opt_in
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLHNC, attn_groups)
+
+
 def allocate_worker_cache(monkeypatch, specs, num_blocks, layout=KVCacheLayout.LBNHC):
     config = make_config()
     config.kv_transfer_config = None
@@ -426,7 +450,13 @@ def allocate_worker_cache(monkeypatch, specs, num_blocks, layout=KVCacheLayout.L
     sfa_backend, indexer_backend = config.model_config.hf_text_config.get_ascend_mla_backends()
     for name, spec in specs.items():
         backend = indexer_backend if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa_backend
-        layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
+        layers[name] = Mock(
+            spec=attn_utils.MLAAttention,
+            kv_sharing_target_layer_name=None,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            get_attn_backend=lambda backend=backend: backend,
+        )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: layers)
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
@@ -563,17 +593,15 @@ def test_builder_uses_the_same_native_cost_for_planning_and_materialization(over
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {983040 * 11}
 
 
-def test_worker_does_not_scale_the_shared_pool_budget_twice(monkeypatch):
+def test_worker_does_not_scale_the_shared_pool_budget_twice():
     specs = make_specs()
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
     groups = make_groups(config, specs)
     worker = NPUWorker.__new__(NPUWorker)
     worker.vllm_config = config
-    worker.get_kv_cache_layer_configs = lambda: builder_inputs(specs)
-    monkeypatch.setattr("vllm_ascend.worker.worker.get_kv_cache_groups", lambda *args: groups)
     budget = 128 * 1024 * 1024
-    assert worker._scale_kv_cache_memory_for_multi_group(budget) == budget
+    assert worker._reserve_hisparse_alignment_budget(budget) == budget
     builder = make_builder(config)
     cost = _pool_bytes_per_block_from_builder(builder, config, groups)
     assert builder.get_kv_cache_config_from_groups(config, groups, budget // cost).num_blocks == 136
@@ -596,7 +624,9 @@ def make_hisparse_config(specs):
         attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
+        cache_config=SimpleNamespace(
+            cache_dtype="auto", num_gpu_blocks_override=None, prefix_cache_retention_interval=None
+        ),
         compilation_config=SimpleNamespace(
             static_forward_context={name: SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64) for name in specs}
         ),
