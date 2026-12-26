@@ -21,7 +21,13 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
-from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
+from vllm_ascend.attention.utils import (
+    SFA_QSFA_TILE_SIZE,
+    PreprocessType,
+    maybe_save_kv_layer_to_connector,
+    merge_prefill_chunks,
+    wait_for_kv_layer_from_connector,
+)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse.c8 import compact_c8_indices
@@ -320,10 +326,12 @@ class LoopAttentionImpl:
             return output.zero_()
         metadata = get_forward_context().attn_metadata
         assert isinstance(metadata, dict)
+        # Window attention bypasses the layer transfer hooks in AscendSFAImpl._forward_impl.
+        wait_for_kv_layer_from_connector(layer_name)
         main = metadata[self.source.layer_name]
         impl = self.source.impl
         with impl._o_proj_batch(main):
-            return impl.forward_window(
+            result = impl.forward_window(
                 hidden_states,
                 kv_cache,
                 attn_metadata,
@@ -332,3 +340,5 @@ class LoopAttentionImpl:
                 main_metadata=main,
                 window_size=self.window,
             )
+        maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+        return result

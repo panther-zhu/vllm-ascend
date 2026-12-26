@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import ANY, MagicMock, Mock, call
 
 import pytest
 import torch
@@ -17,6 +17,7 @@ from vllm.model_executor.models import deepseek_v2
 
 from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention import sfa_v1
+from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.attention.utils import PreprocessType
@@ -113,15 +114,13 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("mode", ["hisparse", "eagle", "pd"])
+@pytest.mark.parametrize("mode", ["hisparse", "eagle"])
 def test_text_model_rejects_unsupported_runtime_modes(mode):
     value = config()
     if mode == "hisparse":
         value.attention_config = SimpleNamespace(hisparse_config=object())
-    elif mode == "eagle":
-        value.speculative_config = SimpleNamespace(method="eagle")
     else:
-        value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
+        value.speculative_config = SimpleNamespace(method="eagle")
     with pytest.raises(ValueError, match="GLM-5.4"):
         validate_glm54_config(value)
 
@@ -142,6 +141,50 @@ def test_mtp_is_supported():
     value = config()
     value.speculative_config = SimpleNamespace(method="mtp")
     assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
+
+
+@pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "fp8", "int8"])
+@pytest.mark.parametrize(("producer", "consumer"), [(True, False), (False, True)])
+def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, producer, consumer):
+    value = config()
+    value.cache_config.cache_dtype = cache_dtype
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector=connector,
+        kv_connector_extra_config={"use_layerwise": False},
+        is_kv_producer=producer,
+        is_kv_consumer=consumer,
+    )
+
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
+
+
+def test_pd_accepts_a5_fp8_layerwise_v2():
+    value = config()
+    value.cache_config.cache_dtype = "fp8"
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2",
+        kv_connector_extra_config={"use_layerwise": True},
+        is_kv_producer=True,
+        is_kv_consumer=False,
+    )
+
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
+
+
+@pytest.mark.parametrize(("producer", "consumer"), [(True, True), (False, False)])
+def test_pd_rejects_ambiguous_transfer_role(producer, consumer):
+    value = config()
+    value.cache_config.cache_dtype = "int8"
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2",
+        kv_connector_extra_config={"use_layerwise": False},
+        is_kv_producer=producer,
+        is_kv_consumer=consumer,
+    )
+
+    with pytest.raises(ValueError, match="exactly one KV transfer role"):
+        validate_glm54_config(value)
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
@@ -371,7 +414,9 @@ def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monke
     saved = torch.tensor([[2, -1, 2, 5], [1, -1, -1, -1], [-1, -1, -1, -1]], dtype=torch.int32)
     impl.topk_indices_buffer = saved.clone()
     q = torch.ones(3, 1, 2)
-    impl._preprocess_window = Mock(return_value=(q, q))
+    events = Mock()
+    events.preprocess.return_value = q, q
+    impl._preprocess_window = events.preprocess
     impl._v_up_proj = lambda latent: latent.flatten(1)
     impl.o_proj = lambda hidden: (hidden, None)
 
@@ -408,8 +453,16 @@ def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monke
     metadata = {source.layer_name: main, layer.mla_attn.layer_name: local}
     ctx = SimpleNamespace(no_compile_layers=context, attn_metadata=metadata, cudagraph_runtime_mode=CUDAGraphMode.NONE)
 
+    connector = SimpleNamespace(
+        has_connector_metadata=lambda: True, wait_for_layer_load=events.wait, save_kv_layer=events.save
+    )
+    monkeypatch.setattr(attention_utils, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(attention_utils, "is_v1_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(attention_utils, "get_kv_transfer_group", lambda: connector)
+
     def attend(**kwargs):
         history = kwargs["key"] is source.kv_cache[0]
+        events.attend("main" if history else "window")
         assert kwargs["key"] is (source.kv_cache[0] if history else window[0])
         assert kwargs["block_table"] is (main if history else local).block_table
         assert kwargs["return_softmax_lse"] and kwargs["sparse_mode"] == 0
@@ -431,9 +484,18 @@ def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monke
     hidden = torch.ones(4, 2)
     with override_forward_context(ctx):
         result = layer(local.positions, hidden)
+        local.num_actual_tokens = 0
+        torch.testing.assert_close(layer(local.positions, hidden), torch.zeros_like(hidden))
         ctx.attn_metadata = None
         torch.testing.assert_close(layer(local.positions, hidden), torch.zeros_like(hidden))
-    impl._preprocess_window.assert_called_once()
+    name = layer.mla_attn.layer_name
+    assert events.method_calls == [
+        call.wait(name),
+        call.preprocess(ANY, ANY, ANY),
+        call.attend("main"),
+        call.attend("window"),
+        call.save(name, list(window), metadata),
+    ]
     live, written_cache, written_metadata = impl._preprocess_window.call_args.args
     torch.testing.assert_close(live, hidden[:3])
     assert written_cache is window and written_metadata is local

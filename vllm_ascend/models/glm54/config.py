@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import torch
 from transformers import GlmMoeDsaConfig, PreTrainedConfig
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
@@ -258,6 +258,16 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
+def _validate_glm54_transfer(transfer: KVTransferConfig) -> None:
+    connector = transfer.kv_connector
+    if connector in ("MultiConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"):
+        return
+    if connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
+        raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
+    if transfer.is_kv_producer == transfer.is_kv_consumer:
+        raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
+
+
 def validate_glm54_config(vllm_config):
     model = vllm_config.model_config
     config = getattr(model, "hf_text_config", model.hf_config)
@@ -293,7 +303,7 @@ def validate_glm54_config(vllm_config):
         if cache_dtype not in ("int8", "fp8"):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
     elif transfer is not None:
-        raise ValueError("GLM-5.4 text generation requires colocated KV cache")
+        _validate_glm54_transfer(transfer)
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
     if getattr(config, "llama_4_scaling", None) is not None:

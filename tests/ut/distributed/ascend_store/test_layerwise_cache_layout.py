@@ -18,7 +18,10 @@ from vllm.v1.kv_cache_interface import (
 )
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
     get_cache_reuse_policy,
@@ -26,10 +29,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_pl
     plan_layerwise_cache_reuse,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    CacheReusePolicy,
     LayerwiseCacheConfig,
     allocate_cache_backing,
     apply_layerwise_kv_cache_plan,
     get_cache_views,
+    get_layerwise_cache_indices,
     get_layerwise_reuse_layout,
     get_physical_layer_index,
 )
@@ -78,7 +83,10 @@ def _runtime(num_layers, num_buffers, model_type="glm5_next_text", **extra):
 
 def _plan(config, runtime, rules):
     return LayerwiseCachePlanner(
-        config, runtime, runtime.kv_transfer_config.kv_connector_extra_config, spec_reuse_rules=rules
+        config,
+        runtime,
+        runtime.kv_transfer_config.kv_connector_extra_config,
+        reuse_policy=CacheReusePolicy(spec_reuse_rules=rules),
     ).build()
 
 
@@ -216,6 +224,31 @@ def test_physical_layer_index_supports_mtp_names(
     expected,
 ):
     assert get_physical_layer_index(layer_name, 4) == expected
+
+
+def test_glm_loop_mtp_cache_ownership_sets_execution_order():
+    target = "language_model.model.layers.78.self_attn.attn"
+    target_indexer = "language_model.model.layers.78.self_attn.indexer.k_cache"
+    draft = "model.layers.78.self_attn.attn"
+    draft_indexer = "model.layers.78.self_attn.indexer.k_cache"
+    next_draft = "model.layers.79.self_attn.attn"
+    indexer_spec = AscendSFAIndexerCacheSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.int8)
+    specs = {
+        target: SimpleNamespace(is_draft=False),
+        target_indexer: indexer_spec,
+        draft: SimpleNamespace(is_draft=True),
+        draft_indexer: indexer_spec,
+        next_draft: SimpleNamespace(is_draft=True),
+    }
+
+    assert get_layerwise_cache_indices(specs, 106, 78) == {
+        target: 78,
+        target_indexer: 78,
+        draft: 106,
+        draft_indexer: 106,
+        next_draft: 107,
+    }
+    assert get_layerwise_cache_indices(specs, 106, None)[draft_indexer] == 78
 
 
 def test_pp_stage_uses_global_independent_layers():
